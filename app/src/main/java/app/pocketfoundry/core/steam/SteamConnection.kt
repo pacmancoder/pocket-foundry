@@ -13,6 +13,8 @@ import `in`.dragonbra.javasteam.steam.handlers.steamunifiedmessages.SteamUnified
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.LogOnDetails
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.SteamUser
 import `in`.dragonbra.javasteam.steam.handlers.steamuser.callback.LoggedOnCallback
+import `in`.dragonbra.javasteam.steam.handlers.steamuserstats.SteamUserStats
+import `in`.dragonbra.javasteam.types.SteamID
 import `in`.dragonbra.javasteam.steam.steamclient.SteamClient
 import `in`.dragonbra.javasteam.steam.steamclient.callbackmgr.CallbackManager
 import `in`.dragonbra.javasteam.steam.steamclient.callbacks.ConnectedCallback
@@ -124,7 +126,11 @@ class SteamConnection : Closeable {
 
     val cloud: SteamCloud get() = client.getHandler(SteamCloud::class.java)!!
 
+    val userStats: SteamUserStats get() = client.getHandler(SteamUserStats::class.java)!!
+
     val unified: SteamUnifiedMessages get() = client.getHandler(SteamUnifiedMessages::class.java)!!
+
+    val steamId: SteamID? get() = loggedOn.getNow(null)?.clientSteamID
 
     /** This sign-in's own number, once signed in. */
     val instance: Long get() = runCatching { loggedOn.getNow(null) }.getOrNull()?.clientInstanceId ?: 0L

@@ -24,6 +24,7 @@ import app.pocketfoundry.core.runtime.Runtime
 import app.pocketfoundry.core.runtime.Sdl
 import app.pocketfoundry.core.saves.GameFilesProvider
 import app.pocketfoundry.core.saves.Saves
+import app.pocketfoundry.core.steam.CloudSaves
 import app.pocketfoundry.core.system.Paths
 import app.pocketfoundry.core.system.Settings
 import app.pocketfoundry.core.system.Settings.SpriteQuality
@@ -31,7 +32,11 @@ import app.pocketfoundry.core.system.TAG
 import app.pocketfoundry.core.system.X11Prefs
 import app.pocketfoundry.core.system.mainHandler
 import app.pocketfoundry.core.system.readOrEmpty
+import app.pocketfoundry.core.steam.SteamAchievements
+import app.pocketfoundry.core.steam.SteamConnection
+import app.pocketfoundry.core.steam.SteamState
 import java.io.IOException
+import java.io.File
 import java.time.LocalDate
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
@@ -335,6 +340,27 @@ object Session {
             if (verdict.outcome == Drivers.Outcome.RAN) settings.played = true
             report(context, paths, game, verdict, quit, name)
             setState(State.STOPPED)
+            syncAchievements(context, paths)
+        }
+    }
+
+    private fun syncAchievements(context: Context, paths: Paths) {
+        val state = SteamState.of(context)
+        val account = state.account ?: return
+        if (!File(paths.gameData, "achievements.dat").isFile) return
+        thread(name = "pocketfoundry-steam-achievements", isDaemon = true) {
+            runCatching {
+                SteamConnection().use { steam ->
+                    val renewed = steam.logOn(account, state.loginId)
+                    if (renewed.token != account.token) {
+                        state.account = renewed
+                        state.save()
+                    }
+                    SteamAchievements(steam).sync(CloudSaves.FACTORIO, File(paths.gameData, "achievements.dat"))
+                }
+            }.onSuccess { result ->
+                if (result.unlocked.isNotEmpty()) Log.i(TAG, "Steam achievements unlocked: ${result.unlocked.joinToString()}")
+            }.onFailure { Log.w(TAG, "Steam achievement sync", it) }
         }
     }
 

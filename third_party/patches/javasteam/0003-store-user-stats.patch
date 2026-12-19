@@ -1,0 +1,90 @@
+diff --git a/src/main/java/in/dragonbra/javasteam/steam/handlers/steamuserstats/SteamUserStats.kt b/src/main/java/in/dragonbra/javasteam/steam/handlers/steamuserstats/SteamUserStats.kt
+index 26f7722..2216b28 100644
+--- a/src/main/java/in/dragonbra/javasteam/steam/handlers/steamuserstats/SteamUserStats.kt
++++ b/src/main/java/in/dragonbra/javasteam/steam/handlers/steamuserstats/SteamUserStats.kt
+@@ -10,10 +10,12 @@ import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesClientserver2
+ import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesClientserverLbs.CMsgClientLBSFindOrCreateLB
+ import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesClientserverLbs.CMsgClientLBSGetLBEntries
+ import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesClientserverUserstats.CMsgClientGetUserStats
++import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesClientserverUserstats.CMsgClientStoreUserStats2
+ import `in`.dragonbra.javasteam.steam.handlers.ClientMsgHandler
+ import `in`.dragonbra.javasteam.steam.handlers.steamuserstats.callback.FindOrCreateLeaderboardCallback
+ import `in`.dragonbra.javasteam.steam.handlers.steamuserstats.callback.LeaderboardEntriesCallback
+ import `in`.dragonbra.javasteam.steam.handlers.steamuserstats.callback.NumberOfPlayersCallback
++import `in`.dragonbra.javasteam.steam.handlers.steamuserstats.callback.StoreUserStatsCallback
+ import `in`.dragonbra.javasteam.steam.handlers.steamuserstats.callback.UserStatsCallback
+ import `in`.dragonbra.javasteam.steam.steamclient.callbackmgr.CallbackMsg
+ import `in`.dragonbra.javasteam.types.AsyncJobSingle
+@@ -211,6 +213,32 @@ class SteamUserStats : ClientMsgHandler() {
+         return AsyncJobSingle(this.client, msg.sourceJobID)
+     }
+ 
++    /**
++     * Stores the current stat values for the logged-in user. Achievement bits are part of the
++     * bit-backed stat values; callers must preserve the other bits and submit the schema CRC.
++     */
++    @JavaSteamAddition
++    fun storeUserStats(appId: Int, crcStats: Int, stats: Collection<Stats>): AsyncJobSingle<StoreUserStatsCallback> {
++        val steamID = requireNotNull(client.steamID) { "No SteamID, the client is not logged on" }
++        val msg = ClientMsgProtobuf<CMsgClientStoreUserStats2.Builder>(
++            CMsgClientStoreUserStats2::class.java,
++            EMsg.ClientStoreUserStats2
++        ).apply {
++            sourceJobID = client.getNextJobID()
++            body.gameId = appId.toLong()
++            body.setteeSteamId = steamID.convertToUInt64()
++            body.crcStats = crcStats
++            stats.forEach {
++                body.addStats(CMsgClientStoreUserStats2.Stats.newBuilder()
++                    .setStatId(it.statId)
++                    .setStatValue(it.statValue)
++                    .build())
++            }
++        }
++        client.send(msg)
++        return AsyncJobSingle(client, msg.sourceJobID)
++    }
++
+     /**
+      * Handles a client message. This should not be called directly.
+      * @param packetMsg The packet message that contains the data.
+@@ -228,6 +256,7 @@ class SteamUserStats : ClientMsgHandler() {
+             EMsg.ClientLBSFindOrCreateLBResponse -> FindOrCreateLeaderboardCallback(packetMsg)
+             EMsg.ClientLBSGetLBEntriesResponse -> LeaderboardEntriesCallback(packetMsg)
+             EMsg.ClientGetUserStatsResponse -> UserStatsCallback(packetMsg)
++            EMsg.ClientStoreUserStatsResponse -> StoreUserStatsCallback(packetMsg)
+             else -> null
+         }
+     }
+diff --git a/src/main/java/in/dragonbra/javasteam/steam/handlers/steamuserstats/callback/StoreUserStatsCallback.kt b/src/main/java/in/dragonbra/javasteam/steam/handlers/steamuserstats/callback/StoreUserStatsCallback.kt
+new file mode 100644
+index 0000000..37bdd2a
+--- /dev/null
++++ b/src/main/java/in/dragonbra/javasteam/steam/handlers/steamuserstats/callback/StoreUserStatsCallback.kt
+@@ -0,0 +1,26 @@
++package `in`.dragonbra.javasteam.steam.handlers.steamuserstats.callback
++
++import `in`.dragonbra.javasteam.base.ClientMsgProtobuf
++import `in`.dragonbra.javasteam.base.IPacketMsg
++import `in`.dragonbra.javasteam.enums.EResult
++import `in`.dragonbra.javasteam.protobufs.steamclient.SteammessagesClientserverUserstats.CMsgClientStoreUserStatsResponse
++import `in`.dragonbra.javasteam.steam.steamclient.callbackmgr.CallbackMsg
++import `in`.dragonbra.javasteam.util.JavaSteamAddition
++
++@JavaSteamAddition
++class StoreUserStatsCallback(packetMsg: IPacketMsg) : CallbackMsg() {
++    val result: EResult
++    val gameId: Long
++    val statsOutOfDate: Boolean
++
++    init {
++        val msg = ClientMsgProtobuf<CMsgClientStoreUserStatsResponse.Builder>(
++            CMsgClientStoreUserStatsResponse::class.java,
++            packetMsg
++        )
++        jobID = msg.targetJobID
++        result = EResult.from(msg.body.eresult)
++        gameId = msg.body.gameId
++        statsOutOfDate = msg.body.statsOutOfDate
++    }
++}
