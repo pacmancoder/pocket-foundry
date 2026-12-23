@@ -6,9 +6,11 @@ import android.net.Network
 import android.os.SystemClock
 import android.util.Log
 import app.pocketfoundry.core.game.Session
+import app.pocketfoundry.core.runtime.Runtime
 import app.pocketfoundry.core.saves.Saves
 import app.pocketfoundry.core.system.Cancel
 import app.pocketfoundry.core.system.Paths
+import app.pocketfoundry.core.system.Settings
 import app.pocketfoundry.core.system.TAG
 import app.pocketfoundry.core.system.background
 import app.pocketfoundry.core.system.mainHandler
@@ -88,7 +90,12 @@ object SteamSync {
         else -> sinceMs >= CHECK_MS || savesChanged()
     }
 
-    fun sync(context: Context, picks: Map<String, CloudSync.Pick> = emptyMap(), anySize: Boolean = false) {
+    fun sync(
+        context: Context,
+        picks: Map<String, CloudSync.Pick> = emptyMap(),
+        anySize: Boolean = false,
+        achievementChoice: AchievementSync.Choice = AchievementSync.Choice.NONE,
+    ) {
         val app = context.applicationContext
         val state = SteamState.of(app)
         val account = state.account ?: return
@@ -103,16 +110,36 @@ object SteamSync {
                     state.account = steam.logOn(account, state.loginId)
                     state.save()
                     val paths = Paths(app)
-                    CloudSync(steam, state, paths.saves, now.cancel, paths.gameData).run(picks, limit) { text, done ->
-                        val percent = done?.let { (it * 100).toInt() }
-                        if (text to percent != told) {
-                            told = text to percent
-                            mainHandler.post { if (trip === now) status = Status.Working(text, done) }
-                        }
-                    }.also {
-                        state.lastSync = System.currentTimeMillis()
-                        state.save()
+                    val syncAchievements = Settings(app).steamAchievements
+                    val achievementsInitialized = Settings(app).steamAchievementsInitialized
+                    val achievementFiles = CloudSync.AchievementFiles(
+                        paths.achievements,
+                        paths.achievementsSnapshot,
+                        paths.achievementsQueue,
+                        paths.gameReadData,
+                        paths.achievementsPrototypes,
+                        syncToSteam = syncAchievements,
+                        needsInit = syncAchievements && !achievementsInitialized,
+                        onInitialized = {
+                            if (Settings(app).steamAchievements) Settings(app).steamAchievementsInitialized = true
+                        },
+                    ) { onDump ->
+                        AchievementPrototypes.loadOrDump(paths, now.cancel, onDump = {
+                            onDump()
+                            Runtime.prepare(app)
+                        })
                     }
+                    CloudSync(steam, state, paths.saves, now.cancel, paths.gameData, achievementFiles = achievementFiles)
+                        .run(picks, limit, { text, done ->
+                            val percent = done?.let { (it * 100).toInt() }
+                            if (text to percent != told) {
+                                told = text to percent
+                                mainHandler.post { if (trip === now) status = Status.Working(text, done) }
+                            }
+                        }, achievementChoice).also {
+                            state.lastSync = System.currentTimeMillis()
+                            state.save()
+                        }
                 }
             } finally {
                 now.finished.countDown()
@@ -130,6 +157,24 @@ object SteamSync {
             if (ended == Status.Offline) tellWhenOnline(app)
             status = ended
         }
+    }
+
+    /** Leaves pending achievements in the unlock queue and diff base intact until the next sync. */
+    fun postponeAchievements(result: CloudSync.Result) {
+        status = ended(
+            CloudSync.Result(
+                result.got,
+                result.sent,
+                result.later,
+                result.achievements,
+                pendingAchievements = emptyList(),
+                postponedAchievements = result.postponedAchievements + result.pendingAchievements.size,
+                achievementWarning = result.achievementWarning,
+                clearedAchievements = result.clearedAchievements,
+                uploadPhoneAchievements = result.uploadPhoneAchievements,
+                achievementNote = result.achievementNote,
+            )
+        )
     }
 
     fun signedIn(context: Context) {
@@ -151,7 +196,8 @@ object SteamSync {
     }
 
     internal fun ended(result: CloudSync.Result): Status =
-        if (result.later.any { !it.save.autosave }) Status.Choose(result) else Status.Synced(result)
+        if (result.later.any { !it.save.autosave } || result.pendingAchievements.isNotEmpty()) Status.Choose(result)
+        else Status.Synced(result)
 
     internal fun ended(error: Throwable): Status = when {
         error is SteamRefused && error.again -> Status.SignInAgain
@@ -166,7 +212,13 @@ object SteamSync {
         val saves = Saves.all(paths).map { "${it.name}:${it.length()}:${it.lastModified()}" }
         val blueprints = listOfNotNull(CloudBlueprints.localFile(paths.gameData))
             .map { "${it.name}:${it.length()}:${it.lastModified()}" }
-        return saves + blueprints
+        val achievements = if (Settings(context).steamAchievements) {
+            CloudAchievements.localFiles(paths.gameData)
+                .map { "${it.name}:${it.length()}:${it.lastModified()}" }
+        } else {
+            emptyList()
+        }
+        return saves + blueprints + achievements
     }
 
     private fun metered(context: Context) = context.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered

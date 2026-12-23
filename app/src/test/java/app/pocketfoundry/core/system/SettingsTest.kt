@@ -93,4 +93,18 @@ class SettingsTest {
         Settings(prefs, betaApp = true).betaDrivers = false
         assertEquals(false, Settings(prefs, betaApp = true).betaDrivers)
     }
+
+    @Test fun `steam achievement sync is off by default and persists when toggled`() {
+        val prefs = FakePrefs()
+        assertEquals(false, Settings(prefs).steamAchievements)
+        assertEquals(false, Settings(prefs).steamAchievementsInitialized)
+        Settings(prefs).steamAchievements = true
+        Settings(prefs).steamAchievementsInitialized = true
+        assertEquals(true, Settings(prefs).steamAchievements)
+        assertEquals(true, Settings(prefs).steamAchievementsInitialized)
+        Settings(prefs).steamAchievements = false
+        Settings(prefs).steamAchievementsInitialized = false
+        assertEquals(false, Settings(prefs).steamAchievements)
+        assertEquals(false, Settings(prefs).steamAchievementsInitialized)
+    }
 }

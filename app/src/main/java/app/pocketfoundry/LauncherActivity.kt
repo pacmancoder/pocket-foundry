@@ -31,6 +31,7 @@ import app.pocketfoundry.core.logs.ScreenLog
 import app.pocketfoundry.core.runtime.Runtime
 import app.pocketfoundry.core.saves.OldApp
 import app.pocketfoundry.core.saves.Saves
+import app.pocketfoundry.core.steam.AchievementPrototypes
 import app.pocketfoundry.core.steam.SteamSync
 import app.pocketfoundry.core.system.GITHUB
 import app.pocketfoundry.core.system.Paths
@@ -46,6 +47,7 @@ import app.pocketfoundry.ui.screens.launcher.FirstRunQuestions
 import app.pocketfoundry.ui.screens.launcher.HomeScreen
 import app.pocketfoundry.ui.screens.launcher.ImportScreen
 import app.pocketfoundry.ui.screens.launcher.MemoryWarningDialog
+import app.pocketfoundry.ui.screens.launcher.ProcessingDialog
 import app.pocketfoundry.ui.screens.launcher.DOWNLOAD
 import app.pocketfoundry.ui.screens.launcher.SettingsScreen
 import app.pocketfoundry.ui.screens.launcher.SignInActivity
@@ -102,6 +104,23 @@ class LauncherActivity : FullScreenActivity() {
     private var onPicked: ((List<Uri>) -> Unit)? = null
     private val sessionChanged: () -> Unit = { refresh() }
     private val cloudChanged: () -> Unit = { if (SteamSync.running) home.showCloud(busy) else refresh() }
+    private val processingDialog by lazy {
+        ProcessingDialog(
+            this,
+            title = "Processing achievements info",
+            message = "Reading achievement definitions",
+            detail = "Running Factorio headlessly once to read achievement thresholds for this version.",
+            onCancel = { AchievementPrototypes.cancelProcessing() },
+        )
+    }
+    private var resumed = false
+    private val updateProcessingDialog = Runnable {
+        if (!resumed || isFinishing || isDestroyed) return@Runnable
+        if (AchievementPrototypes.processing) processingDialog.show() else processingDialog.dismiss()
+    }
+    private val processingChanged: () -> Unit = {
+        mainHandler.post(updateProcessingDialog)
+    }
 
     // Android may recreate the activity while the picker is open.
     private val gamePicker = registerForActivityResult(StartActivityForResult()) { result -> picked(result)?.let(::importGame) }
@@ -166,14 +185,20 @@ class LauncherActivity : FullScreenActivity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         stage?.resume()
         Session.addListener(sessionChanged)
         SteamSync.addListener(cloudChanged)
+        AchievementPrototypes.addListener(processingChanged)
         Session.keepAlive(this)
         refresh()
+        updateProcessingDialog.run()
     }
 
     override fun onPause() {
+        resumed = false
+        mainHandler.removeCallbacks(updateProcessingDialog)
+        AchievementPrototypes.removeListener(processingChanged)
         SteamSync.removeListener(cloudChanged)
         Session.removeListener(sessionChanged)
         stage?.pause()

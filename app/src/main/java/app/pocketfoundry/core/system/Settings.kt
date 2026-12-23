@@ -60,6 +60,9 @@ class Settings(private val prefs: SharedPreferences, betaApp: Boolean = false) {
     var animatedButtons by prefs.bool(ANIMATED_BUTTONS, true)
     var phoneDefaultsSet by prefs.bool("phoneDefaultsSet", false)
     var soundsByRam by prefs.bool("soundsByRam", false)
+    /** Syncs Factorio achievements with Steam and Steam Cloud; off by default because unlocks are manual. */
+    var steamAchievements by prefs.bool("steamAchievements", false)
+    var steamAchievementsInitialized by prefs.bool("steamAchievementsInitialized", false)
 
     fun setPhoneDefaults(phone: Phone, onlyUnset: Boolean) = prefs.edit {
         fun put(key: String, value: Boolean) { if (!onlyUnset || !prefs.contains(key)) putBoolean(key, value) }
