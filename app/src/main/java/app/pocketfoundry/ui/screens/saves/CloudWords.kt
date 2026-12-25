@@ -1,5 +1,6 @@
 package app.pocketfoundry.ui.screens.saves
 
+import app.pocketfoundry.core.steam.CloudAchievements
 import app.pocketfoundry.core.steam.CloudBlueprints
 import app.pocketfoundry.core.steam.CloudSync
 import app.pocketfoundry.core.steam.SteamSync.Status
@@ -21,9 +22,9 @@ internal fun cloudLook(status: Status): CloudLook = when (status) {
     is Status.Choose -> {
         val choices = status.result.later.filter { !it.save.autosave }
         val words = when {
-            choices.size == 1 && choices[0].save.isBlueprint -> "Choose blueprints"
+            choices.size == 1 && choices[0].save.isGameFile -> "Choose ${choices[0].save.title.lowercase()}"
             choices.size == 1 -> "Choose a save"
-            choices.any { it.save.isBlueprint } -> "Choose for ${choices.size} files"
+            choices.any { it.save.isGameFile } -> "Choose for ${choices.size} files"
             else -> "Choose for ${choices.size} saves"
         }
         CloudLook(CloudMark.NEEDS_YOU, words)
@@ -52,9 +53,20 @@ internal fun autosaveWords(result: CloudSync.Result): String? {
     else "$which are different on Steam, so they weren't synced. To move one of those games, save it under its own name."
 }
 
+internal fun achievementNote(result: CloudSync.Result): String? {
+    val unlocked = when (val count = result.achievementsUnlocked.size) {
+        0 -> null
+        1 -> "Unlocked 1 achievement on Steam."
+        else -> "Unlocked $count achievements on Steam."
+    }
+    return listOfNotNull(unlocked, result.achievementWarning).takeIf { it.isNotEmpty() }?.joinToString(" ")
+}
+
+private val GAME_FILE_TITLES = setOf(CloudBlueprints.TITLE, CloudAchievements.TITLE, CloudAchievements.MODDED_TITLE)
+
 private fun names(titles: List<String>) = when {
     titles.isEmpty() -> null
-    titles.size > 3 -> "${titles.size} " + if (CloudBlueprints.TITLE in titles) "files" else "saves"
+    titles.size > 3 -> "${titles.size} " + if (titles.any { it in GAME_FILE_TITLES }) "files" else "saves"
     titles.size == 1 -> titles[0]
     else -> titles.dropLast(1).joinToString(", ") + " and " + titles.last()
 }

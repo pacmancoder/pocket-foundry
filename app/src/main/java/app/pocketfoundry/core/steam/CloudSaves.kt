@@ -1,21 +1,31 @@
 package app.pocketfoundry.core.steam
 
 import app.pocketfoundry.core.saves.GameFilesProvider
+import java.io.File
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
-/** A file in Factorio's Steam Cloud: a save or the global blueprint library. [path] is Steam's own name for it. */
+/** A file in Factorio's Steam Cloud: a save, global blueprint library, or achievement file. [path] is Steam's own name for it. */
 data class CloudSave(val name: String, val path: String, val sha: String, val time: Long, val size: Long) {
-    val title get() = CloudBlueprints.titleOrNull(name) ?: name.removeSuffix(".zip")
+    val title get() = CloudBlueprints.titleOrNull(name) ?: CloudAchievements.titleOrNull(name) ?: name.removeSuffix(".zip")
     val autosave get() = name.startsWith("_autosave", ignoreCase = true)
     val isBlueprint get() = CloudBlueprints.isBlueprint(name)
+    val isAchievement get() = CloudAchievements.isAchievementFile(name)
+    val isGameFile get() = isBlueprint || isAchievement
 }
 
 object CloudSaves {
     const val FACTORIO = 427520
+    const val PHONE = "phone"
+    const val STEAM = "steam"
 
     enum class Step { GET, SAME, PUT, BOTH_CHANGED, DELETED }
 
     private val ROOT = Regex("%[^%/]*%")
     private const val SAVES = "factorio/saves/"
+    private val SAVED = DateTimeFormatter.ofPattern("yyyy-MM-dd-HHmmss", Locale.ROOT)
 
     /** Where a save goes up when Steam has none to copy the place from: Windows', as the PC client's own. */
     const val FOLDER = "%WinAppDataRoaming%Factorio/saves/"
@@ -30,11 +40,27 @@ object CloudSaves {
         return plain.substring(at + SAVES.length).takeIf(::isSave)
     }
 
+    /** Normalized filename for Factorio's ISteamRemoteStorage files (root or `remote/`), or null for nested paths. */
+    fun remoteName(path: String): String? {
+        val plain = path.replace('\\', '/').replace(ROOT, "").trimStart('/').lowercase()
+        val stripped = plain.removePrefix("remote/")
+        return stripped.takeIf { '/' !in it && it.isNotEmpty() }
+    }
+
     /** Folders and unfinished autosaves stay out, and so does the app's own half-downloaded file. */
     fun isSave(name: String) = GameFilesProvider.isPlainName(name) && !name.startsWith(".") &&
         name.endsWith(".zip", ignoreCase = true) && !name.endsWith(".tmp.zip", ignoreCase = true)
 
     fun key(name: String) = name.lowercase()
+
+    fun formatBackupTime(saved: Long, zone: ZoneId = ZoneId.systemDefault()): String =
+        SAVED.format(Instant.ofEpochMilli(saved).atZone(zone))
+
+    fun copyBackup(source: File, backup: File) {
+        val saved = source.lastModified()
+        source.copyTo(backup, overwrite = true)
+        backup.setLastModified(saved)
+    }
 
     /** Sha-1s: null where the save isn't, and [synced] where both sides were at the last sync. */
     fun step(cloud: String?, phone: String?, synced: String?): Step = when {

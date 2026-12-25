@@ -13,6 +13,8 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import androidx.core.widget.doAfterTextChanged
 import app.pocketfoundry.LauncherActivity
+import app.pocketfoundry.core.steam.AchievementQueue
+import app.pocketfoundry.core.steam.CloudAchievements
 import app.pocketfoundry.core.steam.CloudBlueprints
 import app.pocketfoundry.core.steam.CloudSaves
 import app.pocketfoundry.core.steam.CloudSync
@@ -23,6 +25,7 @@ import app.pocketfoundry.core.steam.SteamState
 import app.pocketfoundry.core.steam.SteamSync
 import app.pocketfoundry.core.steam.SteamSync.Status
 import app.pocketfoundry.core.system.Cancel
+import app.pocketfoundry.core.system.Paths
 import app.pocketfoundry.core.system.TAG
 import app.pocketfoundry.core.system.background
 import app.pocketfoundry.core.system.mainHandler
@@ -235,13 +238,18 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
                 only(accountBar, progress.view)
                 if (status.done == null) progress.busy(status.text) else progress.show(status.text, status.done)
             }
-            is Status.Synced -> told(movedWords(status.result) ?: "Up to date.", autosaveWords(status.result) ?: SYNCS_ITSELF, syncNow)
+            is Status.Synced -> {
+                val extra = listOfNotNull(autosaveWords(status.result), achievementNote(status.result))
+                    .takeIf { it.isNotEmpty() }?.joinToString(" ")
+                told(movedWords(status.result) ?: "Up to date.", extra ?: SYNCS_ITSELF, syncNow)
+                if (status.result.achievementWarning != null) note(extra ?: status.result.achievementWarning, error = true)
+            }
             is Status.Choose -> {
                 val saves = conflicts(status.result)
                 val head = when {
-                    saves.size == 1 && saves[0].save.isBlueprint -> "${saves[0].save.title} changed both here and on Steam."
+                    saves.size == 1 && saves[0].save.isGameFile -> "${saves[0].save.title} changed both here and on Steam."
                     saves.size == 1 -> "\"${saves[0].save.title}\" changed both here and on Steam."
-                    saves.any { it.save.isBlueprint } -> "${saves.size} files changed both here and on Steam."
+                    saves.any { it.save.isGameFile } -> "${saves.size} files changed both here and on Steam."
                     else -> "${saves.size} saves changed both here and on Steam."
                 }
                 told(head, "Both copies stay as they are until you choose.", choose)
@@ -305,11 +313,12 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
                 picked = pick
                 host.close()
             }
-        val ask = if (save.isBlueprint) "Which ${save.title.lowercase()} to keep?" else "Which ${save.title} to keep?"
+        val ask = if (save.isGameFile) "Which ${save.title.lowercase()} to keep?" else "Which ${save.title} to keep?"
         host.show(ask, 560, "Later", onDismiss = { mainHandler.post { onPicked(picked) } }) {
-            if (save.isBlueprint) {
+            if (save.isGameFile) {
+                val backups = if (save.isBlueprint) CloudBlueprints.BACKUPS else CloudAchievements.BACKUPS
                 message("The one you pick replaces the other.",
-                        "The other is kept in Files, in ${CloudBlueprints.BACKUPS}.")
+                        "The other is kept in Files, in $backups.")
             }
             add(row(launcher) {
                 add(side("This phone", phone, phone >= save.time, CloudSync.Pick.PHONE), width = 0, height = BUTTON_HEIGHT, weight = 1f)
@@ -343,6 +352,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
             try {
                 SteamConnection(cancel).also { connection = it }.use { it.revoke(account, state.loginId) }
             } finally {
+                AchievementQueue.clear(Paths(launcher).achievementsQueue)
                 state.signOut()
             }
         }) { result ->

@@ -11,6 +11,7 @@ import app.pocketfoundry.core.game.FrameCounter
 import app.pocketfoundry.core.game.GameEnvironment
 import app.pocketfoundry.core.game.GameHints
 import app.pocketfoundry.core.logs.ScreenLog
+import app.pocketfoundry.core.steam.SteamAchievementBridge
 import app.pocketfoundry.core.system.Paths
 import app.pocketfoundry.core.system.ResolutionScale
 import app.pocketfoundry.core.system.Settings
@@ -20,6 +21,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
+import java.net.ProtocolFamily
+import java.net.StandardProtocolFamily
+import java.net.UnixDomainSocketAddress
+import java.nio.channels.Channels
+import java.nio.channels.ServerSocketChannel
+import java.nio.file.Files
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+import kotlin.io.path.createTempDirectory
 
 /** C's spacing, line breaks and expressions can change without changing what it does; the names and values can't. */
 class ContractTest {
@@ -214,6 +226,137 @@ class ContractTest {
         val on = GameEnvironment.layer(emptyMap(), paths, Route.PHONE, low = true).getValue(GameEnvironment.LOW_HALF)
         assertTrue("pocketfoundry-low.c doesn't take $on for halving",
                    Regex("""strcmp\(\s*\w+\s*,\s*"${Regex.escape(on)}"\s*\)""").containsMatchIn(layer))
+    }
+
+    @Test fun `the Steam achievements hook reads the socket the app names and is built with the runtime`() {
+        val hook = read("runtime/programs/pocketfoundry-steam.c")
+        assertEquals(SteamAchievementBridge.SOCKET_ENV, string(define(hook, "SOCKET_ENV")))
+        assertTrue("pocketfoundry-steam.c doesn't call getenv(SOCKET_ENV)",
+                   Regex("""\bgetenv\s*\(\s*SOCKET_ENV\s*\)""").containsMatchIn(hook))
+        assertTrue("build-programs.sh doesn't build libpocketfoundry-steam.so",
+                   read("runtime/programs/build-programs.sh").contains("libpocketfoundry-steam.so"))
+    }
+
+    @Test fun `the Steam achievements LD_PRELOAD library hooks a RELRO vtable and reports mode and IDs`() {
+        assumeTrue("Linux only", System.getProperty("os.name").orEmpty().lowercase().contains("linux"))
+        val dir = createTempDirectory("pf-s").toFile()
+        try {
+            val so = File(dir, "libpocketfoundry-steam.so")
+            val hookSrc = File("../runtime/programs/pocketfoundry-steam.c").absoluteFile
+            fun runChecked(cmd: List<String>, env: Map<String, String> = emptyMap()): String {
+                val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+                pb.environment().putAll(env)
+                val process = pb.start()
+                val out = process.inputStream.bufferedReader().readText()
+                assertEquals("Command failed: $cmd\n$out", 0, process.waitFor())
+                return out
+            }
+            runChecked(listOf("cc", "-O2", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-fPIC", "-shared",
+                              "-o", so.path, hookSrc.path, "-ldl"))
+
+            val mockSrc = File(dir, "mock.c").apply {
+                writeText("""
+                    #include <stdio.h>
+                    #include <string.h>
+                    #include <sys/stat.h>
+
+                    void unlock_stub(void* self, const char* name) __asm__("_ZN21SteamContextInterface17unlockAchievementEPKc");
+                    void unlock_stub(void* self, const char* name) {
+                        (void)self;
+                        printf("STUB:%s\n", name);
+                    }
+
+                    typedef void (*unlock_fn)(void*, const char*);
+                    extern void* const steam_vtable[31] __asm__("_ZTV21SteamContextInterface");
+                    void* const steam_vtable[31] = {
+                        [22] = (void*)unlock_stub,
+                    };
+
+                    int main(int argc, char** argv) {
+                        if (argc < 2) return 2;
+                        struct stat st;
+                        if (strcmp(argv[1], "vanilla") == 0) {
+                            if (stat(argv[2], &st) != 0) return 3;
+                        } else if (strcmp(argv[1], "modded") == 0) {
+                            if (stat(argv[2], &st) != 0) return 4;
+                        }
+                        void* const* volatile vt = &steam_vtable[2];
+                        unlock_fn fn = (unlock_fn)vt[20];
+                        fn((void*)&vt, "getting-on-track");
+                        if (strcmp(argv[1], "vanilla") == 0) {
+                            fn((void*)&vt, "lazy-bastard");
+                        }
+                        return 0;
+                    }
+                """.trimIndent())
+            }
+            val mockBin = File(dir, "mock")
+            runChecked(listOf("cc", "-O2", "-fPIE", "-pie", "-Wl,-z,relro,-z,now", "-o", mockBin.path, mockSrc.path))
+
+            val unrelatedSrc = File(dir, "unrelated.c").apply { writeText("int main(void) { return 0; }\n") }
+            val unrelatedBin = File(dir, "unrelated")
+            runChecked(listOf("cc", "-O2", "-fPIE", "-pie", "-o", unrelatedBin.path, unrelatedSrc.path))
+
+            val vanillaFile = File(dir, "achievements.dat").apply { writeText("v") }
+            val moddedFile = File(dir, "achievements-modded.dat").apply { writeText("m") }
+
+            fun runScenario(bin: File, args: List<String>, socketEnv: String?, expectedCount: Int = 0): Pair<String, List<String>> {
+                val sockFile = File(dir, "s-${System.nanoTime()}")
+                val received = Collections.synchronizedList(ArrayList<String>())
+                val latch = CountDownLatch(expectedCount)
+                val server = ServerSocketChannel::class.java
+                    .getMethod("open", ProtocolFamily::class.java)
+                    .invoke(null, StandardProtocolFamily.UNIX) as ServerSocketChannel
+                server.bind(UnixDomainSocketAddress.of(sockFile.toPath()))
+                val acceptor = thread(isDaemon = true) {
+                    try {
+                        while (true) {
+                            server.accept().use { ch ->
+                                Channels.newInputStream(ch).bufferedReader(Charsets.UTF_8).forEachLine {
+                                    received += it
+                                    latch.countDown()
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+                val env = HashMap<String, String>().apply {
+                    put("LD_PRELOAD", so.path)
+                    if (socketEnv != null) put(SteamAchievementBridge.SOCKET_ENV, sockFile.path)
+                }
+                val output = try {
+                    runChecked(listOf(bin.path) + args, env).also {
+                        if (expectedCount > 0) latch.await(2, TimeUnit.SECONDS) else Thread.sleep(50)
+                    }
+                } finally {
+                    server.close()
+                    acceptor.join(2000)
+                    Files.deleteIfExists(sockFile.toPath())
+                }
+                return output to received.toList()
+            }
+
+            val (vanillaOut, vanillaEvents) = runScenario(mockBin, listOf("vanilla", vanillaFile.path), "on", expectedCount = 2)
+            assertTrue(vanillaOut, vanillaOut.contains("STUB:getting-on-track") && vanillaOut.contains("STUB:lazy-bastard"))
+            assertEquals(listOf("U V getting-on-track", "U V lazy-bastard"), vanillaEvents)
+
+            val (moddedOut, moddedEvents) = runScenario(mockBin, listOf("modded", moddedFile.path), "on", expectedCount = 1)
+            assertTrue(moddedOut, moddedOut.contains("STUB:getting-on-track"))
+            assertEquals(listOf("U M getting-on-track"), moddedEvents)
+
+            val (_, unknownEvents) = runScenario(mockBin, listOf("unknown"), "on", expectedCount = 1)
+            assertEquals(listOf("U U getting-on-track"), unknownEvents)
+
+            val (unsetOut, unsetEvents) = runScenario(mockBin, listOf("vanilla", vanillaFile.path), null, expectedCount = 0)
+            assertTrue(unsetOut, unsetOut.contains("STUB:getting-on-track"))
+            assertTrue(unsetEvents.isEmpty())
+
+            val (_, unrelatedEvents) = runScenario(unrelatedBin, emptyList(), "on", expectedCount = 0)
+            assertTrue(unrelatedEvents.isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test fun `libhybris reads Android's properties by the names the app sets`() {

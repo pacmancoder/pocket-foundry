@@ -58,4 +58,19 @@ class GameEnvironmentTest {
         assertEquals("1", low[GameEnvironment.LOW_HALF])
         assertNull(low[GameEnvironment.GPU_MEMORY])
     }
+
+    @Test fun `mergePreload combines LD_PRELOAD entries without overwriting or duplicating them`() {
+        val base = mapOf("FOO" to "bar", "LD_PRELOAD" to "/a.so:/b.so")
+        val merged = GameEnvironment.mergePreload(
+            base,
+            mapOf("LD_PRELOAD" to "/b.so:/c.so", "COLD" to "1"),
+            mapOf("LD_PRELOAD" to paths.steamAchievements.path, "STEAM" to paths.steamSocket.path),
+            emptyMap(),
+        )
+        assertEquals("/a.so:/b.so:/c.so:${paths.steamAchievements.path}", merged["LD_PRELOAD"])
+        assertEquals("bar", merged["FOO"])
+        assertEquals("1", merged["COLD"])
+        assertEquals(paths.steamSocket.path, merged["STEAM"])
+        assertNull(GameEnvironment.mergePreload(mapOf("FOO" to "bar"), mapOf("LD_PRELOAD" to " : "))["LD_PRELOAD"])
+    }
 }
