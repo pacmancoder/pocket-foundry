@@ -9,6 +9,7 @@ import app.pocketfoundry.core.game.Session
 import app.pocketfoundry.core.saves.Saves
 import app.pocketfoundry.core.system.Cancel
 import app.pocketfoundry.core.system.Paths
+import app.pocketfoundry.core.system.Settings
 import app.pocketfoundry.core.system.TAG
 import app.pocketfoundry.core.system.background
 import app.pocketfoundry.core.system.mainHandler
@@ -99,11 +100,20 @@ object SteamSync {
         var told: Pair<String, Int?>? = null
         background("steam-sync", {
             try {
+                SteamAchievementBridge.stopWithin(STOPPING_MS)
                 SteamConnection(now.cancel).also { now.connection = it }.use { steam ->
                     state.account = steam.logOn(account, state.loginId)
                     state.save()
                     val paths = Paths(app)
-                    CloudSync(steam, state, paths.saves, now.cancel, paths.gameData).run(picks, limit) { text, done ->
+                    val queue = paths.achievementsQueue.takeIf { Settings(app).steamAchievements }
+                    CloudSync(
+                        steam = steam,
+                        state = state,
+                        saves = paths.saves,
+                        cancel = now.cancel,
+                        gameData = paths.gameData,
+                        achievementsQueue = queue,
+                    ).run(picks, limit) { text, done ->
                         val percent = done?.let { (it * 100).toInt() }
                         if (text to percent != told) {
                             told = text to percent
@@ -123,12 +133,16 @@ object SteamSync {
             checkedSaves = savesNow(app)
             result.exceptionOrNull()?.takeUnless { now.cancel.asked }?.let { Log.w(TAG, "Steam Cloud sync", it) }
             val ended = if (now.cancel.asked) Status.NotChecked else result.fold(::ended, ::ended)
-            if (ended == Status.SignInAgain) {
+            val wasSignedIn = state.account != null
+            if (ended == Status.SignInAgain && wasSignedIn) {
                 state.account = null
                 state.save()
             }
             if (ended == Status.Offline) tellWhenOnline(app)
-            status = ended
+            status = if (!wasSignedIn) Status.SignedOut else ended
+            if (!now.cancel.asked && state.account != null && ended != Status.SignInAgain && ended != Status.Offline) {
+                SteamAchievementBridge.resumeDeferred(app)
+            }
         }
     }
 
@@ -139,6 +153,7 @@ object SteamSync {
     }
 
     fun signedOut() {
+        SteamAchievementBridge.cancelPending()
         checkedAt = null
         status = Status.SignedOut
     }
@@ -163,10 +178,14 @@ object SteamSync {
 
     private fun savesNow(context: Context): List<String> {
         val paths = Paths(context)
-        val saves = Saves.all(paths).map { "${it.name}:${it.length()}:${it.lastModified()}" }
-        val blueprints = listOfNotNull(CloudBlueprints.localFile(paths.gameData))
-            .map { "${it.name}:${it.length()}:${it.lastModified()}" }
-        return saves + blueprints
+        return buildList {
+            addAll(Saves.all(paths))
+            CloudBlueprints.localFile(paths.gameData)?.let(::add)
+            addAll(CloudAchievements.localFiles(paths.gameData))
+            if (Settings(context).steamAchievements) {
+                paths.achievementsQueue.takeIf { it.isFile && it.length() > 0L }?.let(::add)
+            }
+        }.map { "${it.name}:${it.length()}:${it.lastModified()}" }
     }
 
     private fun metered(context: Context) = context.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered

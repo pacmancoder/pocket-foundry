@@ -16,6 +16,7 @@ import app.pocketfoundry.core.game.Session
 import app.pocketfoundry.core.logs.GameResults
 import app.pocketfoundry.core.logs.Reports
 import app.pocketfoundry.core.saves.GameFilesProvider
+import app.pocketfoundry.core.steam.SteamAchievementBridge
 import app.pocketfoundry.core.system.GITHUB
 import app.pocketfoundry.core.system.Paths
 import app.pocketfoundry.core.system.Phone
@@ -94,6 +95,10 @@ class SettingsScreen(private val launcher: LauncherActivity) {
     private val animatedButtons = checkBox(launcher, settings.animatedButtons) {
         settings.animatedButtons = it
         ControlSprites.reload()
+    }
+    private val steamAchievements = checkBox(launcher, settings.steamAchievements) {
+        settings.steamAchievements = it
+        if (!it) SteamAchievementBridge.cancelPending()
     }
     private var idle = true
     private val border = Dropdown(launcher, BORDERS.map { it.second }) {
@@ -213,6 +218,7 @@ class SettingsScreen(private val launcher: LauncherActivity) {
         setting(label(launcher, "", 15f).apply { text = withNote("Keep fast cores awake", "warmer, more battery", Factorio.FAINT) },
                 checkBox(launcher, settings.keepCoresAwake) { settings.keepCoresAwake = it }, controlHeight = SMALL_HEIGHT),
         checkSetting("Detailed logs", settings.detailedLogs) { settings.detailedLogs = it },
+        noteSetting("Steam achievements", "unlock on Steam as you earn them", steamAchievements),
         setting(driverDownloadsLabel, driverDownloads, controlHeight = SMALL_HEIGHT),
         setting(label(launcher, "", 15f).apply { text = withNote("Beta drivers", "newer versions, first", Factorio.FAINT) },
                 checkBox(launcher, settings.betaDrivers) { settings.betaDrivers = it }, controlHeight = SMALL_HEIGHT),
@@ -313,6 +319,7 @@ class SettingsScreen(private val launcher: LauncherActivity) {
         lightLoading.isChecked = settings.lightLoading
         soundsOnStorage.isChecked = settings.soundsOnStorage
         animatedButtons.isChecked = settings.animatedButtons
+        steamAchievements.isChecked = settings.steamAchievements
         border.selected = BORDERS.indexOfFirst { it.first == settings.border }.coerceAtLeast(0)
         frameRate.selected = Settings.FRAME_RATES.indexOf(settings.frameRate)
         sprites.selected = settings.spriteQuality.ordinal
