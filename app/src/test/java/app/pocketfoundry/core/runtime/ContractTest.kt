@@ -17,6 +17,7 @@ import app.pocketfoundry.core.system.ResolutionScale
 import app.pocketfoundry.core.system.Settings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -24,12 +25,15 @@ import java.io.File
 import java.net.ProtocolFamily
 import java.net.StandardProtocolFamily
 import java.net.UnixDomainSocketAddress
+import java.nio.channels.AsynchronousCloseException
 import java.nio.channels.Channels
+import java.nio.channels.ClosedChannelException
 import java.nio.channels.ServerSocketChannel
 import java.nio.file.Files
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.io.path.createTempDirectory
 
@@ -229,69 +233,234 @@ class ContractTest {
     }
 
     @Test fun `the Steam achievements hook reads the socket the app names and is built with the runtime`() {
+        val header = read("runtime/programs/pocketfoundry-steam-protocol.h")
         val hook = read("runtime/programs/pocketfoundry-steam.c")
-        assertEquals(SteamAchievementBridge.SOCKET_ENV, string(define(hook, "SOCKET_ENV")))
-        assertTrue("pocketfoundry-steam.c doesn't call getenv(SOCKET_ENV)",
-                   Regex("""\bgetenv\s*\(\s*SOCKET_ENV\s*\)""").containsMatchIn(hook))
-        assertTrue("build-programs.sh doesn't build libpocketfoundry-steam.so",
-                   read("runtime/programs/build-programs.sh").contains("libpocketfoundry-steam.so"))
+        val build = read("runtime/programs/build-programs.sh")
+        assertEquals(SteamAchievementBridge.SOCKET_ENV, string(define(header, "PF_STEAM_SOCKET_ENV")))
+        assertEquals(128, define(header, "PF_STEAM_MAX_ID_LEN").toInt())
+        assertEquals(2, define(header, "PF_STEAM_UNLOCK_PREFIX_SIZE").toInt())
+        assertEquals(6, define(header, "PF_STEAM_STAT_PREFIX_SIZE").toInt())
+        assertEquals(SteamAchievementBridge.HEADER_SIZE, define(header, "PF_STEAM_HEADER_SIZE").toInt())
+        assertEquals(SteamAchievementBridge.MAX_BODY_LEN, define(header, "PF_STEAM_MAX_BODY_LEN").toInt())
+        assertEquals(SteamAchievementBridge.EVENT_UNLOCK, define(header, "PF_STEAM_EVENT_UNLOCK").toInt())
+        assertEquals(SteamAchievementBridge.EVENT_STAT, define(header, "PF_STEAM_EVENT_STAT").toInt())
+        assertEquals(SteamAchievementBridge.MODE_UNKNOWN, define(header, "PF_STEAM_MODE_UNKNOWN").toInt())
+        assertEquals(SteamAchievementBridge.MODE_VANILLA, define(header, "PF_STEAM_MODE_VANILLA").toInt())
+        assertEquals(SteamAchievementBridge.MODE_MODDED, define(header, "PF_STEAM_MODE_MODDED").toInt())
+        assertTrue("pocketfoundry-steam.c doesn't include pocketfoundry-steam-protocol.h",
+                   hook.contains("#include \"pocketfoundry-steam-protocol.h\""))
+        assertTrue("pocketfoundry-steam.c doesn't call getenv(PF_STEAM_SOCKET_ENV)",
+                   Regex("""\bgetenv\s*\(\s*PF_STEAM_SOCKET_ENV\s*\)""").containsMatchIn(hook))
+        val steamBuildLine = build.lineSequence().firstOrNull { it.contains("libpocketfoundry-steam.so") }
+        assertTrue("build-programs.sh doesn't build libpocketfoundry-steam.so", steamBuildLine != null)
+        assertTrue("build-programs.sh doesn't enable branch protection for libpocketfoundry-steam.so",
+                   steamBuildLine!!.contains("-mbranch-protection=standard"))
     }
 
-    @Test fun `the Steam achievements LD_PRELOAD library hooks a RELRO vtable and reports mode and IDs`() {
+    @Test fun `the Steam achievements binary wire protocol matches between C and Kotlin`() {
+        assumeTrue("Linux only", System.getProperty("os.name").orEmpty().lowercase().contains("linux"))
+        val header = File("../runtime/programs/pocketfoundry-steam-protocol.h").absoluteFile
+        val dir = createTempDirectory("pf-sw").toFile()
+        try {
+            val bin = File(dir, "wire")
+            val src = File(dir, "wire.c").apply {
+                writeText("""
+                    #include <stdio.h>
+                    #include <stdint.h>
+                    #include <string.h>
+                    #include "${header.path}"
+
+                    static void emit(const uint8_t* buf, size_t n) {
+                        if (n == 0) { fprintf(stderr, "encode failed\n"); return; }
+                        fwrite(buf, 1, n, stdout);
+                    }
+
+                    int main(void) {
+                        uint8_t buf[PF_STEAM_MAX_FRAME_SIZE];
+                        const char* a = "getting-on-track";
+                        const char* s1 = "electronic-circuits-production-overall";
+                        const char* s2 = "neg-stat";
+                        const char* s3 = "max-stat";
+                        const char* s4 = "min-stat";
+                        emit(buf, pf_steam_encode_unlock(buf, sizeof buf, PF_STEAM_MODE_VANILLA, a, strlen(a)));
+                        emit(buf, pf_steam_encode_stat(buf, sizeof buf, PF_STEAM_MODE_MODDED, s1, strlen(s1), 10000));
+                        emit(buf, pf_steam_encode_stat(buf, sizeof buf, PF_STEAM_MODE_UNKNOWN, s2, strlen(s2), -42));
+                        emit(buf, pf_steam_encode_stat(buf, sizeof buf, PF_STEAM_MODE_VANILLA, s3, strlen(s3), INT32_MAX));
+                        emit(buf, pf_steam_encode_stat(buf, sizeof buf, PF_STEAM_MODE_VANILLA, s4, strlen(s4), INT32_MIN));
+                        return 0;
+                    }
+                """.trimIndent())
+            }
+            val compile = ProcessBuilder("cc", "-O2", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-aliasing=2", "-Werror", "-o", bin.path, src.path)
+                .redirectErrorStream(true).start()
+            val compileOut = compile.inputStream.bufferedReader().readText()
+            assertEquals("Compile failed:\n$compileOut", 0, compile.waitFor())
+            val raw = ProcessBuilder(bin.path).start().let { p ->
+                val bytes = p.inputStream.readBytes()
+                assertEquals(0, p.waitFor())
+                bytes
+            }
+            val input = raw.inputStream()
+            val events = ArrayList<SteamAchievementBridge.Event?>()
+            while (true) {
+                val frame = SteamAchievementBridge.readFrame(input) ?: break
+                events += SteamAchievementBridge.parseFrame(frame)
+            }
+            assertEquals(
+                listOf(
+                    SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.VANILLA, "getting-on-track"),
+                    SteamAchievementBridge.Event.Stat(
+                        SteamAchievementBridge.ModMode.MODDED,
+                        "electronic-circuits-production-overall",
+                        10000,
+                    ),
+                    SteamAchievementBridge.Event.Stat(SteamAchievementBridge.ModMode.UNKNOWN, "neg-stat", -42),
+                    SteamAchievementBridge.Event.Stat(SteamAchievementBridge.ModMode.VANILLA, "max-stat", Int.MAX_VALUE),
+                    SteamAchievementBridge.Event.Stat(SteamAchievementBridge.ModMode.VANILLA, "min-stat", Int.MIN_VALUE),
+                ),
+                events,
+            )
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun `the Steam achievements LD_PRELOAD library hooks RELRO and rodata vtables safely`() {
         assumeTrue("Linux only", System.getProperty("os.name").orEmpty().lowercase().contains("linux"))
         val dir = createTempDirectory("pf-s").toFile()
         try {
             val so = File(dir, "libpocketfoundry-steam.so")
             val hookSrc = File("../runtime/programs/pocketfoundry-steam.c").absoluteFile
-            fun runChecked(cmd: List<String>, env: Map<String, String> = emptyMap()): String {
+            val coldSo = File(dir, "libpocketfoundry-cold.so")
+            val coldSrc = File("../runtime/programs/pocketfoundry-cold.c").absoluteFile
+            val coldDir = File(dir, "cold").apply { mkdirs() }
+
+            fun runChecked(
+                cmd: List<String>,
+                env: Map<String, String> = emptyMap(),
+                removeEnv: List<String> = emptyList(),
+            ): String {
                 val pb = ProcessBuilder(cmd).redirectErrorStream(true)
+                removeEnv.forEach(pb.environment()::remove)
                 pb.environment().putAll(env)
                 val process = pb.start()
                 val out = process.inputStream.bufferedReader().readText()
                 assertEquals("Command failed: $cmd\n$out", 0, process.waitFor())
                 return out
             }
-            runChecked(listOf("cc", "-O2", "-Wall", "-Wextra", "-Wshadow", "-Werror", "-fPIC", "-shared",
+            runChecked(listOf("cc", "-O2", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-aliasing=2", "-Werror", "-fPIC", "-shared",
                               "-o", so.path, hookSrc.path, "-ldl"))
+            runChecked(listOf("cc", "-O2", "-fPIC", "-shared", "-fno-omit-frame-pointer", "-ftls-model=initial-exec",
+                              "-o", coldSo.path, coldSrc.path, "-ldl", "-lpthread"))
 
             val mockSrc = File(dir, "mock.c").apply {
                 writeText("""
+                    #define _GNU_SOURCE
+                    #include <errno.h>
+                    #include <fcntl.h>
+                    #include <stdint.h>
                     #include <stdio.h>
+                    #include <stdlib.h>
                     #include <string.h>
                     #include <sys/stat.h>
+                    #include <unistd.h>
 
+                    void set_stat_stub(void* self, const char* name, int value) __asm__("_ZN21SteamContextInterface7setStatEPKci");
                     void unlock_stub(void* self, const char* name) __asm__("_ZN21SteamContextInterface17unlockAchievementEPKc");
+
+                    #ifdef RW_VTABLE
+                    struct same_page {
+                        void* vtable[31];
+                        int counter;
+                    };
+                    struct same_page steam_box __asm__("_ZTV21SteamContextInterface") = {
+                        .vtable = { [21] = (void*)set_stat_stub, [22] = (void*)unlock_stub },
+                        .counter = 1,
+                    };
+                    #define steam_vtable (steam_box.vtable)
+                    #define writable_data_counter (steam_box.counter)
+                    #else
+                    static int writable_data_counter = 1;
+                    extern void* const steam_vtable[31] __asm__("_ZTV21SteamContextInterface");
+                    void* const steam_vtable[31] = {
+                        [21] = (void*)set_stat_stub,
+                        [22] = (void*)unlock_stub,
+                    };
+                    #endif
+
+                    void set_stat_stub(void* self, const char* name, int value) {
+                        (void)self;
+                        writable_data_counter += 1;
+                        printf("STAT:%s=%d:data=%d\n", name, value, writable_data_counter);
+                    }
+
                     void unlock_stub(void* self, const char* name) {
                         (void)self;
-                        printf("STUB:%s\n", name);
+                        writable_data_counter += 1;
+                        printf("STUB:%s:data=%d\n", name, writable_data_counter);
                     }
 
                     typedef void (*unlock_fn)(void*, const char*);
-                    extern void* const steam_vtable[31] __asm__("_ZTV21SteamContextInterface");
-                    void* const steam_vtable[31] = {
-                        [22] = (void*)unlock_stub,
-                    };
+                    typedef void (*stat_fn)(void*, const char*, int);
 
                     int main(int argc, char** argv) {
                         if (argc < 2) return 2;
+                        #ifdef RW_VTABLE
+                        const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+                        if (((uintptr_t)&steam_vtable[22] & ~(page - 1)) != ((uintptr_t)&writable_data_counter & ~(page - 1))) {
+                            fprintf(stderr, "RW_VTABLE not on same page\n");
+                            return 8;
+                        }
+                        #endif
+                        void* mem = malloc(128);
+                        if (!mem) return 9;
+                        memset(mem, 0x5a, 128);
+                        free(mem);
+
                         struct stat st;
+                        struct stat64 st64;
                         if (strcmp(argv[1], "vanilla") == 0) {
                             if (stat(argv[2], &st) != 0) return 3;
                         } else if (strcmp(argv[1], "modded") == 0) {
                             if (stat(argv[2], &st) != 0) return 4;
+                        } else if (strcmp(argv[1], "lstat-modded") == 0) {
+                            if (lstat(argv[2], &st) != 0) return 10;
+                        } else if (strcmp(argv[1], "sticky-modded") == 0) {
+                            if (fstatat(AT_FDCWD, argv[2], &st, 0) != 0) return 5;
+                            if (stat(argv[3], &st) != 0) return 6;
+                        } else if (strcmp(argv[1], "stat64-vanilla") == 0) {
+                            if (stat64(argv[2], &st64) != 0) return 7;
                         }
                         void* const* volatile vt = &steam_vtable[2];
-                        unlock_fn fn = (unlock_fn)vt[20];
-                        fn((void*)&vt, "getting-on-track");
-                        if (strcmp(argv[1], "vanilla") == 0) {
-                            fn((void*)&vt, "lazy-bastard");
+                        stat_fn sfn = (stat_fn)vt[19];
+                        unlock_fn ufn = (unlock_fn)vt[20];
+                        errno = EAGAIN;
+                        ufn((void*)&vt, "getting-on-track");
+                        if (errno != EAGAIN) {
+                            fprintf(stderr, "unlockAchievement clobbered errno: %d\n", errno);
+                            return 11;
                         }
+                        if (strcmp(argv[1], "vanilla") == 0) {
+                            errno = EAGAIN;
+                            sfn((void*)&vt, "electronic-circuits-production-overall", 1234);
+                            if (errno != EAGAIN) {
+                                fprintf(stderr, "setStat clobbered errno: %d\n", errno);
+                                return 12;
+                            }
+                            ufn((void*)&vt, "lazy-bastard");
+                        }
+                        writable_data_counter += 10;
+                        printf("FINAL_DATA:%d\n", writable_data_counter);
                         return 0;
                     }
                 """.trimIndent())
             }
-            val mockBin = File(dir, "mock")
-            runChecked(listOf("cc", "-O2", "-fPIE", "-pie", "-Wl,-z,relro,-z,now", "-o", mockBin.path, mockSrc.path))
+            val mockPie = File(dir, "mock-pie")
+            runChecked(listOf("cc", "-O2", "-fPIE", "-pie", "-Wl,-z,relro,-z,now", "-o", mockPie.path, mockSrc.path))
+            val mockNoPie = File(dir, "mock-nopie")
+            runChecked(listOf("cc", "-O2", "-fno-pie", "-no-pie", "-o", mockNoPie.path, mockSrc.path))
+            val mockRw = File(dir, "mock-rw")
+            runChecked(listOf("cc", "-O2", "-DRW_VTABLE", "-fPIE", "-pie", "-Wl,-z,relro,-z,now", "-o", mockRw.path, mockSrc.path))
 
             val unrelatedSrc = File(dir, "unrelated.c").apply { writeText("int main(void) { return 0; }\n") }
             val unrelatedBin = File(dir, "unrelated")
@@ -300,59 +469,143 @@ class ContractTest {
             val vanillaFile = File(dir, "achievements.dat").apply { writeText("v") }
             val moddedFile = File(dir, "achievements-modded.dat").apply { writeText("m") }
 
-            fun runScenario(bin: File, args: List<String>, socketEnv: String?, expectedCount: Int = 0): Pair<String, List<String>> {
+            fun runScenario(
+                bin: File,
+                args: List<String>,
+                preload: String,
+                socketOverride: String? = null,
+                useSocket: Boolean = true,
+                extraEnv: Map<String, String> = emptyMap(),
+                expectedCount: Int = 0,
+            ): Pair<String, List<SteamAchievementBridge.Event>> {
                 val sockFile = File(dir, "s-${System.nanoTime()}")
-                val received = Collections.synchronizedList(ArrayList<String>())
+                val received = Collections.synchronizedList(ArrayList<SteamAchievementBridge.Event>())
+                val acceptorError = AtomicReference<Throwable?>()
                 val latch = CountDownLatch(expectedCount)
-                val server = ServerSocketChannel::class.java
-                    .getMethod("open", ProtocolFamily::class.java)
-                    .invoke(null, StandardProtocolFamily.UNIX) as ServerSocketChannel
-                server.bind(UnixDomainSocketAddress.of(sockFile.toPath()))
-                val acceptor = thread(isDaemon = true) {
-                    try {
-                        while (true) {
-                            server.accept().use { ch ->
-                                Channels.newInputStream(ch).bufferedReader(Charsets.UTF_8).forEachLine {
-                                    received += it
-                                    latch.countDown()
+                val server = if (useSocket && socketOverride == null) {
+                    (ServerSocketChannel::class.java
+                        .getMethod("open", ProtocolFamily::class.java)
+                        .invoke(null, StandardProtocolFamily.UNIX) as ServerSocketChannel).also {
+                        it.bind(UnixDomainSocketAddress.of(sockFile.toPath()))
+                    }
+                } else null
+                val acceptor = server?.let { srv ->
+                    thread(isDaemon = true) {
+                        try {
+                            while (true) {
+                                srv.accept().use { ch ->
+                                    val input = Channels.newInputStream(ch)
+                                    while (true) {
+                                        val frame = SteamAchievementBridge.readFrame(input) ?: break
+                                        SteamAchievementBridge.parseFrame(frame)?.let { ev ->
+                                            received += ev
+                                            latch.countDown()
+                                        }
+                                    }
                                 }
                             }
+                        } catch (_: ClosedChannelException) {
+                        } catch (_: AsynchronousCloseException) {
+                        } catch (t: Throwable) {
+                            acceptorError.compareAndSet(null, t)
                         }
-                    } catch (_: Exception) {
                     }
                 }
-                val env = HashMap<String, String>().apply {
-                    put("LD_PRELOAD", so.path)
-                    if (socketEnv != null) put(SteamAchievementBridge.SOCKET_ENV, sockFile.path)
+                val env = HashMap<String, String>(extraEnv).apply {
+                    put("LD_PRELOAD", preload)
+                    if (socketOverride != null) put(SteamAchievementBridge.SOCKET_ENV, socketOverride)
+                    else if (useSocket) put(SteamAchievementBridge.SOCKET_ENV, sockFile.path)
                 }
+                val removeEnv = if (!useSocket && socketOverride == null) listOf(SteamAchievementBridge.SOCKET_ENV) else emptyList()
                 val output = try {
-                    runChecked(listOf(bin.path) + args, env).also {
-                        if (expectedCount > 0) latch.await(2, TimeUnit.SECONDS) else Thread.sleep(50)
+                    runChecked(listOf(bin.path) + args, env, removeEnv).also {
+                        if (expectedCount > 0) assertTrue("Timed out waiting for events: $received", latch.await(5, TimeUnit.SECONDS))
+                        else Thread.sleep(50)
                     }
                 } finally {
-                    server.close()
-                    acceptor.join(2000)
+                    server?.close()
+                    acceptor?.join(2000)
                     Files.deleteIfExists(sockFile.toPath())
                 }
+                assertNull("Unexpected acceptor error", acceptorError.get())
                 return output to received.toList()
             }
 
-            val (vanillaOut, vanillaEvents) = runScenario(mockBin, listOf("vanilla", vanillaFile.path), "on", expectedCount = 2)
-            assertTrue(vanillaOut, vanillaOut.contains("STUB:getting-on-track") && vanillaOut.contains("STUB:lazy-bastard"))
-            assertEquals(listOf("U V getting-on-track", "U V lazy-bastard"), vanillaEvents)
+            // PIE RELRO binary with unlock + setStat + writable .data check + errno preservation.
+            val (vanillaOut, vanillaEvents) = runScenario(mockPie, listOf("vanilla", vanillaFile.path), so.path, expectedCount = 3)
+            assertTrue(vanillaOut, vanillaOut.contains("STUB:getting-on-track") && vanillaOut.contains("STAT:electronic-circuits-production-overall=1234") &&
+                vanillaOut.contains("STUB:lazy-bastard") && vanillaOut.contains("FINAL_DATA:14"))
+            assertEquals(
+                listOf(
+                    SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.VANILLA, "getting-on-track"),
+                    SteamAchievementBridge.Event.Stat(
+                        SteamAchievementBridge.ModMode.VANILLA,
+                        "electronic-circuits-production-overall",
+                        1234,
+                    ),
+                    SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.VANILLA, "lazy-bastard"),
+                ),
+                vanillaEvents,
+            )
 
-            val (moddedOut, moddedEvents) = runScenario(mockBin, listOf("modded", moddedFile.path), "on", expectedCount = 1)
+            // non-PIE ET_EXEC binary with vtable in .rodata.
+            val (noPieOut, noPieEvents) = runScenario(mockNoPie, listOf("vanilla", vanillaFile.path), so.path, expectedCount = 3)
+            assertTrue(noPieOut, noPieOut.contains("FINAL_DATA:14"))
+            assertEquals(vanillaEvents, noPieEvents)
+
+            // Writable vtable sharing the exact same OS page as writable .data counter (guards partial-page RELRO skip).
+            val (rwOut, rwEvents) = runScenario(mockRw, listOf("vanilla", vanillaFile.path), so.path, expectedCount = 3)
+            assertTrue(rwOut, rwOut.contains("FINAL_DATA:14"))
+            assertEquals(vanillaEvents, rwEvents)
+
+            // Modded, lstat-modded, and sticky-modded via fstatat followed by stat("achievements.dat").
+            val (moddedOut, moddedEvents) = runScenario(mockPie, listOf("modded", moddedFile.path), so.path, expectedCount = 1)
             assertTrue(moddedOut, moddedOut.contains("STUB:getting-on-track"))
-            assertEquals(listOf("U M getting-on-track"), moddedEvents)
+            assertEquals(listOf(SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.MODDED, "getting-on-track")), moddedEvents)
 
-            val (_, unknownEvents) = runScenario(mockBin, listOf("unknown"), "on", expectedCount = 1)
-            assertEquals(listOf("U U getting-on-track"), unknownEvents)
+            val (_, lstatModdedEvents) = runScenario(mockPie, listOf("lstat-modded", moddedFile.path), so.path, expectedCount = 1)
+            assertEquals(listOf(SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.MODDED, "getting-on-track")), lstatModdedEvents)
 
-            val (unsetOut, unsetEvents) = runScenario(mockBin, listOf("vanilla", vanillaFile.path), null, expectedCount = 0)
+            val (_, stickyEvents) = runScenario(
+                mockPie,
+                listOf("sticky-modded", moddedFile.path, vanillaFile.path),
+                so.path,
+                expectedCount = 1,
+            )
+            assertEquals(listOf(SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.MODDED, "getting-on-track")), stickyEvents)
+
+            // stat64 mode detection.
+            val (_, stat64Events) = runScenario(mockPie, listOf("stat64-vanilla", vanillaFile.path), so.path, expectedCount = 1)
+            assertEquals(listOf(SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.VANILLA, "getting-on-track")), stat64Events)
+
+            // Unknown mode when neither achievements file was stat'd.
+            val (_, unknownEvents) = runScenario(mockPie, listOf("unknown"), so.path, expectedCount = 1)
+            assertEquals(listOf(SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.UNKNOWN, "getting-on-track")), unknownEvents)
+
+            // Co-preload with ACTIVE libpocketfoundry-cold.so in BOTH orders.
+            val coldEnv = mapOf(
+                "POCKETFOUNDRY_COLD" to coldDir.path,
+                "POCKETFOUNDRY_COLD_SITES" to "unlockAchievement",
+            )
+            for (preloadOrder in listOf("${coldSo.path}:${so.path}", "${so.path}:${coldSo.path}")) {
+                val (coOut, coEvents) = runScenario(mockPie, listOf("vanilla", vanillaFile.path), preloadOrder, extraEnv = coldEnv, expectedCount = 3)
+                assertTrue(coOut, coOut.contains("Cold memory: 1 of the game's functions"))
+                assertTrue(coOut, coOut.contains("FINAL_DATA:14"))
+                assertEquals(vanillaEvents, coEvents)
+            }
+
+            // Missing socket does not block or crash.
+            val missingSock = File(dir, "missing-socket").path
+            val (missOut, _) = runScenario(mockPie, listOf("vanilla", vanillaFile.path), so.path, socketOverride = missingSock)
+            assertTrue(missOut, missOut.contains("STUB:getting-on-track") && missOut.contains("FINAL_DATA:14"))
+
+            // Unset socket env disables hook without breaking stub.
+            val (unsetOut, unsetEvents) = runScenario(mockPie, listOf("vanilla", vanillaFile.path), so.path, useSocket = false)
             assertTrue(unsetOut, unsetOut.contains("STUB:getting-on-track"))
             assertTrue(unsetEvents.isEmpty())
 
-            val (_, unrelatedEvents) = runScenario(unrelatedBin, emptyList(), "on", expectedCount = 0)
+            // Unrelated binary with no SteamContextInterface stays untouched.
+            val (_, unrelatedEvents) = runScenario(unrelatedBin, emptyList(), so.path)
             assertTrue(unrelatedEvents.isEmpty())
         } finally {
             dir.deleteRecursively()

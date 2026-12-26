@@ -1,6 +1,7 @@
 package app.pocketfoundry.core.game
 
 import app.pocketfoundry.core.drivers.Route
+import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.system.Paths
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -59,18 +60,35 @@ class GameEnvironmentTest {
         assertNull(low[GameEnvironment.GPU_MEMORY])
     }
 
-    @Test fun `mergePreload combines LD_PRELOAD entries without overwriting or duplicating them`() {
-        val base = mapOf("FOO" to "bar", "LD_PRELOAD" to "/a.so:/b.so")
-        val merged = GameEnvironment.mergePreload(
+    @Test fun `mergeEnvironment combines typed environments and LD_PRELOAD entries without overwriting or duplicating them`() {
+        val base = ProcessEnvironment.fromMap(mapOf("FOO" to "bar", "LD_PRELOAD" to "/a.so:/b.so /c.so"))
+        val merged = GameEnvironment.mergeEnvironment(
             base,
-            mapOf("LD_PRELOAD" to "/b.so:/c.so", "COLD" to "1"),
-            mapOf("LD_PRELOAD" to paths.steamAchievements.path, "STEAM" to paths.steamSocket.path),
-            emptyMap(),
-        )
-        assertEquals("/a.so:/b.so:/c.so:${paths.steamAchievements.path}", merged["LD_PRELOAD"])
+            ProcessEnvironment(variables = mapOf("COLD" to "1"), preloads = listOf("/b.so", "/d.so")),
+            ProcessEnvironment(
+                variables = mapOf("STEAM" to paths.steamSocket.path),
+                preloads = listOf(paths.steamAchievements.path),
+            ),
+            ProcessEnvironment.EMPTY,
+        ).toMap()
+        assertEquals("/a.so:/b.so:/c.so:/d.so:${paths.steamAchievements.path}", merged["LD_PRELOAD"])
         assertEquals("bar", merged["FOO"])
         assertEquals("1", merged["COLD"])
         assertEquals(paths.steamSocket.path, merged["STEAM"])
-        assertNull(GameEnvironment.mergePreload(mapOf("FOO" to "bar"), mapOf("LD_PRELOAD" to " : "))["LD_PRELOAD"])
+        assertNull(GameEnvironment.mergeEnvironment(mapOf("FOO" to "bar"), mapOf("LD_PRELOAD" to " : \t "))["LD_PRELOAD"])
+    }
+
+    @Test fun `mergeEnvironment overrides later scalar variables and rejects direct LD_PRELOAD variable`() {
+        val merged = GameEnvironment.mergeEnvironment(
+            ProcessEnvironment(variables = mapOf("FOO" to "one", "KEEP" to "yes")),
+            ProcessEnvironment(variables = mapOf("FOO" to "two")),
+        )
+        assertEquals("two", merged.variables["FOO"])
+        assertEquals("yes", merged.variables["KEEP"])
+
+        val failed = runCatching {
+            ProcessEnvironment(variables = mapOf(ProcessEnvironment.LD_PRELOAD to "/a.so"))
+        }
+        assertEquals(IllegalArgumentException::class.java, failed.exceptionOrNull()?.javaClass)
     }
 }

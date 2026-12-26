@@ -67,7 +67,7 @@ class Paths(val files: File, nativeLibs: File) {
     val atlasCacheNames = File(gameData, "atlas-cache.dat.astc")
     val saves = File(gameData, "saves")
     val mods = File(gameData, "mods")
-    val achievementsQueue = File(files, "achievements.queue")
+    val achievementsQueue = File(files, "pocketfoundry-achievements.queue")
 
     val drivers = File(files, "drivers")
     val catalog = File(files, "catalog.json")

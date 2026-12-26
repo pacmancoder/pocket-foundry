@@ -9,6 +9,7 @@ import java.io.File
 import java.nio.file.Files
 import java.time.Instant
 import java.time.ZoneOffset
+import java.util.Locale
 
 class CloudAchievementsTest {
     @Test fun `achievement file names come from Steam remote storage root or remote folder`() {
@@ -27,24 +28,74 @@ class CloudAchievementsTest {
         assertNull(CloudAchievements.localName("%WinAppDataRoaming%Factorio/saves/base.zip"))
     }
 
-    @Test fun `titles and flags match vanilla and modded achievement files`() {
+    @Test fun `titles, file types, and flags match saves, blueprints, and achievement files`() {
         assertTrue(CloudAchievements.isAchievementFile("achievements.dat"))
         assertTrue(CloudAchievements.isAchievementFile("ACHIEVEMENTS-MODDED.DAT"))
         assertFalse(CloudAchievements.isAchievementFile("base.zip"))
-        assertFalse(CloudAchievements.isModded("achievements.dat"))
-        assertTrue(CloudAchievements.isModded("achievements-modded.dat"))
         assertEquals("Achievements", CloudAchievements.titleOrNull("achievements.dat"))
         assertEquals("Modded achievements", CloudAchievements.titleOrNull("achievements-modded.dat"))
         assertNull(CloudAchievements.titleOrNull("base.zip"))
 
+        assertEquals(CloudFileType.SAVE, CloudSaves.fileType("base.zip"))
+        assertEquals(CloudFileType.BLUEPRINT, CloudSaves.fileType("blueprint-storage-2.dat"))
+        assertEquals(CloudFileType.ACHIEVEMENT, CloudSaves.fileType("achievements.dat"))
+        assertEquals(CloudFileType.ACHIEVEMENT, CloudSaves.fileType("ACHIEVEMENTS-MODDED.DAT"))
+
+        val save = CloudSave("base.zip", "Factorio/saves/base.zip", "00", time = 1, size = 2)
+        val autosave = CloudSave("_autosave1.zip", "Factorio/saves/_autosave1.zip", "11", time = 1, size = 2)
+        val blueprint = CloudSave("blueprint-storage-2.dat", "blueprint-storage-2.dat.zstd", "22", time = 1, size = 2)
         val vanilla = CloudSave("achievements.dat", "achievements.dat", "aa", time = 1, size = 2)
         val modded = CloudSave("achievements-modded.dat", "achievements-modded.dat", "bb", time = 1, size = 2)
+
+        assertEquals(CloudFileType.SAVE, save.type)
+        assertFalse(save.isGameFile)
+        assertFalse(save.autosave)
+        assertTrue(autosave.autosave)
+        assertEquals(CloudFileType.BLUEPRINT, blueprint.type)
+        assertTrue(blueprint.isBlueprint)
+        assertTrue(blueprint.isGameFile)
+        assertFalse(blueprint.isAchievement)
+        assertEquals(CloudFileType.ACHIEVEMENT, vanilla.type)
         assertTrue(vanilla.isAchievement)
         assertTrue(vanilla.isGameFile)
         assertFalse(vanilla.isBlueprint)
         assertEquals("Achievements", vanilla.title)
+        assertEquals(CloudFileType.ACHIEVEMENT, modded.type)
         assertTrue(modded.isAchievement)
         assertEquals("Modded achievements", modded.title)
+    }
+
+    @Test fun `localFiles returns only existing achievement files`() {
+        val dir = Files.createTempDirectory("pf-ach-local").toFile()
+        try {
+            assertTrue(CloudAchievements.localFiles(dir).isEmpty())
+            val vanilla = File(dir, CloudAchievements.FILE).apply { writeBytes(byteArrayOf(1)) }
+            assertEquals(listOf(vanilla), CloudAchievements.localFiles(dir))
+            val modded = File(dir, CloudAchievements.MODDED_FILE).apply { writeBytes(byteArrayOf(2)) }
+            assertEquals(listOf(vanilla, modded), CloudAchievements.localFiles(dir))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun `case folding uses Locale ROOT under Turkish locale`() {
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"))
+            assertEquals("achievements.dat", CloudAchievements.localName("ACHIEVEMENTS.DAT"))
+            assertEquals("achievements-modded.dat", CloudAchievements.localName("ACHIEVEMENTS-MODDED.DAT"))
+            assertEquals("blueprint-storage-2.dat", CloudBlueprints.localName("BLUEPRINT-STORAGE-2.DAT.ZSTD"))
+            assertEquals("MAIN.ZIP", CloudSaves.saveName("%WinAppDataRoaming%FACTORIO/SAVES/MAIN.ZIP"))
+            assertEquals("main.zip", CloudSaves.key("MAIN.ZIP"))
+            assertEquals("item.zip", CloudSaves.key("ITEM.ZIP"))
+            val saved = Instant.parse("2026-12-22T21:54:22Z").toEpochMilli()
+            assertEquals(
+                "achievements-steam-2026-12-22-215422.dat",
+                CloudAchievements.backup(File("/tmp"), "ACHIEVEMENTS.DAT", CloudAchievements.STEAM, saved, ZoneOffset.UTC).name,
+            )
+        } finally {
+            Locale.setDefault(previous)
+        }
     }
 
     @Test fun `backups keep file stem, owner, timestamp, and contents`() {
@@ -68,6 +119,44 @@ class CloudAchievementsTest {
             assertEquals(1, kept.size)
             assertEquals(listOf<Byte>(4, 5, 6), kept.single().readBytes().toList())
             assertEquals(saved, kept.single().lastModified())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun `SteamState persists lastAccount across SignInAgain and clears it on signOut`() {
+        val dir = Files.createTempDirectory("pf-steam-state").toFile()
+        try {
+            val file = File(dir, "steam.json")
+            val vault = object : Vault {
+                override fun seal(secret: String): String = "enc:$secret"
+                override fun open(sealed: String): String? = sealed.removePrefix("enc:").takeIf { sealed.startsWith("enc:") }
+            }
+            val state = SteamState(file, vault)
+            state.account = SteamState.Account("alice", "tok")
+            state.save()
+            assertEquals("alice", state.lastAccount)
+
+            // Simulate Status.SignInAgain clearing active account while keeping lastAccount for account-switch detection.
+            state.account = null
+            state.save()
+            val reloaded = SteamState(file, vault)
+            assertNull(reloaded.account)
+            assertEquals("alice", reloaded.lastAccount)
+
+            reloaded.signOut()
+            assertNull(reloaded.lastAccount)
+            assertNull(SteamState(file, vault).lastAccount)
+
+            // Legacy steam.json lacking "lastAccount" still preserves account name when vault decryption fails.
+            file.writeText("""{"loginId":1,"account":{"name":"bob","token":"unreadable"}}""")
+            val failingVault = object : Vault {
+                override fun seal(secret: String): String = secret
+                override fun open(sealed: String): String? = null
+            }
+            val legacy = SteamState(file, failingVault)
+            assertNull(legacy.account)
+            assertEquals("bob", legacy.lastAccount)
         } finally {
             dir.deleteRecursively()
         }

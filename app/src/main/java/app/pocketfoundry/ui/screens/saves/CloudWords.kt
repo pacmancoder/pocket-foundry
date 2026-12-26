@@ -4,6 +4,7 @@ import app.pocketfoundry.core.steam.CloudAchievements
 import app.pocketfoundry.core.steam.CloudBlueprints
 import app.pocketfoundry.core.steam.CloudSync
 import app.pocketfoundry.core.steam.SteamSync.Status
+import java.util.Locale
 import kotlin.math.roundToInt
 
 enum class CloudMark { NONE, WORKING, DONE, NEEDS_YOU, WRONG }
@@ -22,7 +23,7 @@ internal fun cloudLook(status: Status): CloudLook = when (status) {
     is Status.Choose -> {
         val choices = status.result.later.filter { !it.save.autosave }
         val words = when {
-            choices.size == 1 && choices[0].save.isGameFile -> "Choose ${choices[0].save.title.lowercase()}"
+            choices.size == 1 && choices[0].save.isGameFile -> "Choose ${choices[0].save.title.lowercase(Locale.ROOT)}"
             choices.size == 1 -> "Choose a save"
             choices.any { it.save.isGameFile } -> "Choose for ${choices.size} files"
             else -> "Choose for ${choices.size} saves"

@@ -24,7 +24,7 @@ class StoreUserStatsCallback(packetMsg: IPacketMsg) : CallbackMsg() {
         )
         val body = msg.body
         jobID = msg.targetJobID
-        result = EResult.from(body.eresult)
+        result = EResult.from(body.eresult) ?: EResult.Fail
         statsOutOfDate = body.statsOutOfDate
         failedValidation = body.statsFailedValidationList.map { it.statId }
     }
@@ -57,8 +57,9 @@ class UserStatsWriter : ClientMsgHandler() {
                 )
             }
         }
+        val job = AsyncJobSingle<StoreUserStatsCallback>(client, msg.sourceJobID)
         client.send(msg)
-        return AsyncJobSingle(client, msg.sourceJobID)
+        return job
     }
 
     override fun handleMsg(packetMsg: IPacketMsg) {

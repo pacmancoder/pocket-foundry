@@ -7,13 +7,27 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+/** Kind of Factorio file synced via Steam Cloud. */
+enum class CloudFileType {
+    SAVE, BLUEPRINT, ACHIEVEMENT;
+
+    val isGameFile get() = this != SAVE
+}
+
 /** A file in Factorio's Steam Cloud: a save, global blueprint library, or achievement file. [path] is Steam's own name for it. */
-data class CloudSave(val name: String, val path: String, val sha: String, val time: Long, val size: Long) {
+data class CloudSave(
+    val name: String,
+    val path: String,
+    val sha: String,
+    val time: Long,
+    val size: Long,
+    val type: CloudFileType = CloudSaves.fileType(name),
+) {
     val title get() = CloudBlueprints.titleOrNull(name) ?: CloudAchievements.titleOrNull(name) ?: name.removeSuffix(".zip")
-    val autosave get() = name.startsWith("_autosave", ignoreCase = true)
-    val isBlueprint get() = CloudBlueprints.isBlueprint(name)
-    val isAchievement get() = CloudAchievements.isAchievementFile(name)
-    val isGameFile get() = isBlueprint || isAchievement
+    val autosave get() = type == CloudFileType.SAVE && name.startsWith("_autosave", ignoreCase = true)
+    val isBlueprint get() = type == CloudFileType.BLUEPRINT
+    val isAchievement get() = type == CloudFileType.ACHIEVEMENT
+    val isGameFile get() = type.isGameFile
 }
 
 object CloudSaves {
@@ -30,19 +44,25 @@ object CloudSaves {
     /** Where a save goes up when Steam has none to copy the place from: Windows', as the PC client's own. */
     const val FOLDER = "%WinAppDataRoaming%Factorio/saves/"
 
+    fun fileType(name: String): CloudFileType = when {
+        CloudBlueprints.isBlueprint(name) -> CloudFileType.BLUEPRINT
+        CloudAchievements.isAchievementFile(name) -> CloudFileType.ACHIEVEMENT
+        else -> CloudFileType.SAVE
+    }
+
     /**
      * The save's name, from Steam's path under any root: Windows keeps Factorio/saves, macOS factorio/saves and
      * Linux .factorio/saves. Null for anything else: saves in folders, unfinished autosaves.
      */
     fun saveName(path: String): String? {
         val plain = path.replace('\\', '/').replace(ROOT, "/")
-        val at = plain.lowercase().indexOf(SAVES).takeIf { it >= 0 } ?: return null
+        val at = plain.lowercase(Locale.ROOT).indexOf(SAVES).takeIf { it >= 0 } ?: return null
         return plain.substring(at + SAVES.length).takeIf(::isSave)
     }
 
     /** Normalized filename for Factorio's ISteamRemoteStorage files (root or `remote/`), or null for nested paths. */
     fun remoteName(path: String): String? {
-        val plain = path.replace('\\', '/').replace(ROOT, "").trimStart('/').lowercase()
+        val plain = path.replace('\\', '/').replace(ROOT, "").trimStart('/').lowercase(Locale.ROOT)
         val stripped = plain.removePrefix("remote/")
         return stripped.takeIf { '/' !in it && it.isNotEmpty() }
     }
@@ -51,7 +71,7 @@ object CloudSaves {
     fun isSave(name: String) = GameFilesProvider.isPlainName(name) && !name.startsWith(".") &&
         name.endsWith(".zip", ignoreCase = true) && !name.endsWith(".tmp.zip", ignoreCase = true)
 
-    fun key(name: String) = name.lowercase()
+    fun key(name: String) = name.lowercase(Locale.ROOT)
 
     fun formatBackupTime(saved: Long, zone: ZoneId = ZoneId.systemDefault()): String =
         SAVED.format(Instant.ofEpochMilli(saved).atZone(zone))

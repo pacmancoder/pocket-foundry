@@ -3,6 +3,7 @@ package app.pocketfoundry.core.game
 import android.content.Context
 import app.pocketfoundry.core.drivers.Drivers
 import app.pocketfoundry.core.drivers.Route
+import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.system.Paths
 import app.pocketfoundry.core.system.Settings
 
@@ -51,21 +52,16 @@ internal object GameEnvironment {
                           if (astc) LOW_ASTC_PINS to paths.atlasCacheNames.path else null)
     }
 
+    /** Merges typed environments while keeping distinct `LD_PRELOAD` entries ordered. */
+    internal fun mergeEnvironment(
+        base: ProcessEnvironment,
+        vararg extras: ProcessEnvironment,
+    ): ProcessEnvironment = extras.fold(base) { acc, extra -> acc.merge(extra) }
+
     /** Merges environment maps while concatenating distinct `LD_PRELOAD` entries with `:`. */
-    internal fun mergePreload(base: Map<String, String>, vararg extras: Map<String, String>): Map<String, String> {
-        val merged = LinkedHashMap(base)
-        val preloads = LinkedHashSet<String>()
-        fun collect(value: String?) {
-            value?.split(':')?.map(String::trim)?.filter(String::isNotEmpty)?.let(preloads::addAll)
-        }
-        collect(base["LD_PRELOAD"])
-        for (extra in extras) {
-            for ((key, value) in extra) {
-                if (key == "LD_PRELOAD") collect(value) else merged[key] = value
-            }
-        }
-        if (preloads.isNotEmpty()) merged["LD_PRELOAD"] = preloads.joinToString(":")
-        else merged.remove("LD_PRELOAD")
-        return merged
-    }
+    internal fun mergeEnvironment(base: Map<String, String>, vararg extras: Map<String, String>): Map<String, String> =
+        mergeEnvironment(
+            ProcessEnvironment.fromMap(base),
+            *extras.map(ProcessEnvironment::fromMap).toTypedArray(),
+        ).toMap()
 }

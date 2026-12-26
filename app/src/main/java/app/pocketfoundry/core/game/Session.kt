@@ -20,6 +20,7 @@ import app.pocketfoundry.core.logs.GameResults
 import app.pocketfoundry.core.logs.MemoryWatch
 import app.pocketfoundry.core.logs.ScreenLog
 import app.pocketfoundry.core.runtime.DebugEnv
+import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.runtime.Program
 import app.pocketfoundry.core.runtime.Runtime
 import app.pocketfoundry.core.runtime.Sdl
@@ -264,16 +265,24 @@ object Session {
         val compression = FactorioConfig.write(context, paths, driver, applied, keyboard = input != Input.PAD)
         if (!testing) GameFilesProvider.unnumberMods(paths.mods).forEach { ScreenLog.add(it) }
         val route = Route.of(paths, driver)
-        val environment = GameEnvironment.mergePreload(
-            GameEnvironment.layer(applied.environment, paths, route, low = settings.spriteQuality == SpriteQuality.LOW,
-                                  astc = compression == Drivers.Compression.ASTC),
-            if (testing) emptyMap() else ColdMemory.environment(context, paths),
-            if (testing) emptyMap() else SteamAchievementBridge.environment(context, paths),
-        )
         val uiScale = "%.4f".format(Locale.ROOT, X11Prefs(context).uiScale)
+        val environment = GameEnvironment.mergeEnvironment(
+            ProcessEnvironment.fromMap(Sdl.environment(paths)),
+            ProcessEnvironment.fromMap(
+                GameEnvironment.layer(
+                    applied.environment,
+                    paths,
+                    route,
+                    low = settings.spriteQuality == SpriteQuality.LOW,
+                    astc = compression == Drivers.Compression.ASTC,
+                )
+            ),
+            if (testing) ProcessEnvironment.EMPTY else ColdMemory.processEnvironment(context, paths),
+            if (testing) ProcessEnvironment.EMPTY else SteamAchievementBridge.processEnvironment(context, paths),
+            ProcessEnvironment(variables = mapOf("SDL_VIDEO_X11_SCALING_FACTOR" to uiScale)),
+        )
         paths.gpuMemory.delete()
-        val started = Program.start(paths, command, paths.gameLog,
-                                    Sdl.environment(paths) + environment + ("SDL_VIDEO_X11_SCALING_FACTOR" to uiScale),
+        val started = Program.start(paths, command, paths.gameLog, environment.toMap(),
                                     route.libraryPath(paths, driver))
         val game = Game(started, driver, testing, MemoryWatch(paths, started))
         // Known before anything else can fail, so that the failed start stops it.

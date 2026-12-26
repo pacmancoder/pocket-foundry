@@ -31,8 +31,6 @@ object CloudAchievements {
     fun isAchievementFile(name: String): Boolean =
         name.equals(FILE, ignoreCase = true) || name.equals(MODDED_FILE, ignoreCase = true)
 
-    fun isModded(name: String): Boolean = name.equals(MODDED_FILE, ignoreCase = true)
-
     fun titleOrNull(name: String): String? = when {
         name.equals(FILE, ignoreCase = true) -> TITLE
         name.equals(MODDED_FILE, ignoreCase = true) -> MODDED_TITLE

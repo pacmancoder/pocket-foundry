@@ -100,20 +100,19 @@ object SteamSync {
         var told: Pair<String, Int?>? = null
         background("steam-sync", {
             try {
-                SteamAchievementBridge.cancelPending()
+                SteamAchievementBridge.stopWithin(STOPPING_MS)
                 SteamConnection(now.cancel).also { now.connection = it }.use { steam ->
                     state.account = steam.logOn(account, state.loginId)
                     state.save()
                     val paths = Paths(app)
-                    val syncAchievements = Settings(app).steamAchievements
+                    val queue = paths.achievementsQueue.takeIf { Settings(app).steamAchievements }
                     CloudSync(
                         steam = steam,
                         state = state,
                         saves = paths.saves,
                         cancel = now.cancel,
                         gameData = paths.gameData,
-                        syncAchievements = syncAchievements,
-                        achievementsQueue = paths.achievementsQueue,
+                        achievementsQueue = queue,
                     ).run(picks, limit) { text, done ->
                         val percent = done?.let { (it * 100).toInt() }
                         if (text to percent != told) {
@@ -140,6 +139,9 @@ object SteamSync {
             }
             if (ended == Status.Offline) tellWhenOnline(app)
             status = ended
+            if (!now.cancel.asked && state.account != null && ended != Status.SignInAgain && ended != Status.Offline) {
+                SteamAchievementBridge.resumeDeferred(app)
+            }
         }
     }
 
@@ -178,16 +180,15 @@ object SteamSync {
         val saves = Saves.all(paths).map { "${it.name}:${it.length()}:${it.lastModified()}" }
         val blueprints = listOfNotNull(CloudBlueprints.localFile(paths.gameData))
             .map { "${it.name}:${it.length()}:${it.lastModified()}" }
-        val achievements = if (Settings(context).steamAchievements) {
-            val files = CloudAchievements.localFiles(paths.gameData)
-                .map { "${it.name}:${it.length()}:${it.lastModified()}" }
-            val queue = paths.achievementsQueue.takeIf { it.isFile && it.length() > 0L }
+        val achievements = CloudAchievements.localFiles(paths.gameData)
+            .map { "${it.name}:${it.length()}:${it.lastModified()}" }
+        val queue = if (Settings(context).steamAchievements) {
+            paths.achievementsQueue.takeIf { it.isFile && it.length() > 0L }
                 ?.let { listOf("${it.name}:${it.length()}:${it.lastModified()}") }.orEmpty()
-            files + queue
         } else {
             emptyList()
         }
-        return saves + blueprints + achievements
+        return saves + blueprints + achievements + queue
     }
 
     private fun metered(context: Context) = context.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered

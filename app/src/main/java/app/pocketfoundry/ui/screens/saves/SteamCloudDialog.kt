@@ -18,6 +18,7 @@ import app.pocketfoundry.core.steam.CloudAchievements
 import app.pocketfoundry.core.steam.CloudBlueprints
 import app.pocketfoundry.core.steam.CloudSaves
 import app.pocketfoundry.core.steam.CloudSync
+import app.pocketfoundry.core.steam.SteamAchievementBridge
 import app.pocketfoundry.core.steam.SteamConnection
 import app.pocketfoundry.core.steam.SteamGuard
 import app.pocketfoundry.core.steam.SteamRefused
@@ -175,9 +176,15 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
         for (view in listOf(name, password, signIn)) view.isEnabled = false
         signIn.text = "Signing in…"
         signingIn = true
+        val previousAccount = state.lastAccount
+        val queueFile = Paths(launcher).achievementsQueue
         val guardData = state.guard(account)
         trip({ cancel ->
-            SteamConnection(cancel).also { connection = it }.use { it.signIn(account, secret, guardData, guard) }
+            SteamConnection(cancel).also { connection = it }.use { it.signIn(account, secret, guardData, guard) }.also { (signedIn, _) ->
+                if (!cancel.asked && previousAccount != null && !previousAccount.equals(signedIn.name, ignoreCase = true)) {
+                    AchievementQueue.clear(queueFile)
+                }
+            }
         }) { result ->
             codeAsked = null
             result.onSuccess { (signedIn, newGuard) ->
@@ -242,7 +249,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
                 val extra = listOfNotNull(autosaveWords(status.result), achievementNote(status.result))
                     .takeIf { it.isNotEmpty() }?.joinToString(" ")
                 told(movedWords(status.result) ?: "Up to date.", extra ?: SYNCS_ITSELF, syncNow)
-                if (status.result.achievementWarning != null) note(extra ?: status.result.achievementWarning, error = true)
+                if (status.result.achievementWarning != null) note.setTextColor(Factorio.ERROR)
             }
             is Status.Choose -> {
                 val saves = conflicts(status.result)
@@ -252,7 +259,10 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
                     saves.any { it.save.isGameFile } -> "${saves.size} files changed both here and on Steam."
                     else -> "${saves.size} saves changed both here and on Steam."
                 }
-                told(head, "Both copies stay as they are until you choose.", choose)
+                val more = listOfNotNull("Both copies stay as they are until you choose.", achievementNote(status.result))
+                    .joinToString(" ")
+                told(head, more, choose)
+                if (status.result.achievementWarning != null) note.setTextColor(Factorio.ERROR)
             }
             is Status.Heavy -> told("${status.bytes / 1_000_000} MB is waiting for Wi-Fi.",
                                     "On mobile data, it only syncs up to 20 MB by itself.", syncAnyway)
@@ -313,7 +323,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
                 picked = pick
                 host.close()
             }
-        val ask = if (save.isGameFile) "Which ${save.title.lowercase()} to keep?" else "Which ${save.title} to keep?"
+        val ask = if (save.isGameFile) "Which ${save.title.lowercase(Locale.ROOT)} to keep?" else "Which ${save.title} to keep?"
         host.show(ask, 560, "Later", onDismiss = { mainHandler.post { onPicked(picked) } }) {
             if (save.isGameFile) {
                 val backups = if (save.isBlueprint) CloudBlueprints.BACKUPS else CloudAchievements.BACKUPS
@@ -349,6 +359,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
         progress.busy("Signing out")
         trip({ cancel ->
             SteamSync.finishWithin(0)
+            SteamAchievementBridge.stopWithin(STOPPING_MS)
             try {
                 SteamConnection(cancel).also { connection = it }.use { it.revoke(account, state.loginId) }
             } finally {
@@ -387,6 +398,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
 
     private companion object {
         const val SYNCS_ITSELF = "It syncs by itself when the app opens and after each game."
+        const val STOPPING_MS = 5_000L
         val running = AtomicReference<Cancel?>()
     }
 }
