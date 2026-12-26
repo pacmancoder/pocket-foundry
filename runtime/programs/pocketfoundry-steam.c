@@ -31,8 +31,11 @@
 #define UNLOCK_SYM "_ZN21SteamContextInterface17unlockAchievementEPKc"
 #define SET_STAT_SYM "_ZN21SteamContextInterface7setStatEPKci"
 
-static char sock_path[sizeof(((struct sockaddr_un*)0)->sun_path)];
-static volatile int enabled;
+static union {
+    struct sockaddr sa;
+    struct sockaddr_un un;
+} sock_addr;
+static socklen_t sock_addrlen;
 
 static int valid_id(const char* name, size_t* out_len) {
     if (!name || !name[0]) return 0;
@@ -49,24 +52,13 @@ static int valid_id(const char* name, size_t* out_len) {
 }
 
 static void send_event(const uint8_t* frame, size_t len) {
-    const size_t plen = strlen(sock_path);
-    if (plen == 0 || plen >= sizeof(((struct sockaddr_un*)0)->sun_path)) return;
-
+    if (sock_addrlen == 0) return;
     const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return;
 
-    union {
-        struct sockaddr sa;
-        struct sockaddr_un un;
-    } addr;
-    memset(&addr, 0, sizeof addr);
-    addr.un.sun_family = AF_UNIX;
-    memcpy(addr.un.sun_path, sock_path, plen + 1);
-    const socklen_t addrlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + plen + 1);
-
     int rc;
     do {
-        rc = connect(fd, &addr.sa, addrlen);
+        rc = connect(fd, &sock_addr.sa, sock_addrlen);
     } while (rc < 0 && errno == EINTR);
 
     if (rc == 0) {
@@ -88,7 +80,7 @@ static void hook_unlock_achievement(void* self, const char* name) {
     (void)self;
     const int saved_errno = errno;
     size_t id_len = 0;
-    if (__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) && valid_id(name, &id_len)) {
+    if (valid_id(name, &id_len)) {
         uint8_t frame[PF_STEAM_MAX_FRAME_SIZE];
         const size_t frame_len = pf_steam_encode_unlock(frame, sizeof frame, name, id_len);
         if (frame_len > 0) send_event(frame, frame_len);
@@ -100,7 +92,7 @@ static void hook_set_stat(void* self, const char* name, int value) {
     (void)self;
     const int saved_errno = errno;
     size_t id_len = 0;
-    if (__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) && valid_id(name, &id_len)) {
+    if (valid_id(name, &id_len)) {
         uint8_t frame[PF_STEAM_MAX_FRAME_SIZE];
         const size_t frame_len = pf_steam_encode_stat(frame, sizeof frame, name, id_len, (int32_t)value);
         if (frame_len > 0) send_event(frame, frame_len);
@@ -113,25 +105,21 @@ struct main_obj {
     uintptr_t first_load_va;
     uintptr_t first_load_off;
     int has_load;
-    int found;
 };
 
 static int first_object(struct dl_phdr_info* info, size_t size, void* out) {
     (void)size;
     struct main_obj* obj = (struct main_obj*)out;
+    if (!info->dlpi_phdr) return 1;
     obj->base = info->dlpi_addr;
-    obj->first_load_va = 0;
-    obj->first_load_off = 0;
-    obj->has_load = 0;
     for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
-        if (info->dlpi_phdr[i].p_type == PT_LOAD) {
+        if (info->dlpi_phdr[i].p_type == PT_LOAD && info->dlpi_phdr[i].p_filesz > 0) {
             obj->first_load_va = info->dlpi_phdr[i].p_vaddr;
             obj->first_load_off = info->dlpi_phdr[i].p_offset;
             obj->has_load = 1;
             break;
         }
     }
-    obj->found = 1;
     return 1;
 }
 
@@ -179,7 +167,7 @@ static void skip_token(const char** pp) {
     *pp = p;
 }
 
-static int parse_maps_line(char* line, struct map_entry* entry) {
+static int parse_maps_line(const char* line, struct map_entry* entry) {
     const char* p = line;
     if (!parse_hex(&p, &entry->lo)) return 0;
     if (*p != '-') return 0;
@@ -198,13 +186,19 @@ static int parse_maps_line(char* line, struct map_entry* entry) {
     skip_spaces(&p);
     skip_token(&p); // inode
     skip_spaces(&p);
-    char* path = (char*)p;
-    size_t len = strlen(path);
-    while (len > 0 && (path[len - 1] == '\r' || path[len - 1] == ' ' || path[len - 1] == '\t')) {
-        path[--len] = '\0';
-    }
-    entry->path = len > 0 ? path : NULL;
+    entry->path = *p ? p : NULL;
     return 1;
+}
+
+static int dispatch_maps_line(
+    char* line,
+    size_t line_len,
+    int (*cb)(const struct map_entry*, void*),
+    void* ctx
+) {
+    line[line_len] = '\0';
+    struct map_entry entry;
+    return parse_maps_line(line, &entry) && cb(&entry, ctx);
 }
 
 // Raw open/read scanner avoids malloc so constructor order with libpocketfoundry-cold.so cannot matter.
@@ -228,13 +222,9 @@ static int scan_proc_maps(int (*cb)(const struct map_entry*, void*), void* ctx) 
         for (ssize_t i = 0; i < n; i++) {
             const char ch = buf[i];
             if (ch == '\n') {
-                if (!overflow && line_len > 0) {
-                    line[line_len] = '\0';
-                    struct map_entry entry;
-                    if (parse_maps_line(line, &entry) && cb(&entry, ctx)) {
-                        stopped = 1;
-                        goto done;
-                    }
+                if (!overflow && line_len > 0 && dispatch_maps_line(line, line_len, cb, ctx)) {
+                    stopped = 1;
+                    goto done;
                 }
                 line_len = 0;
                 overflow = 0;
@@ -244,10 +234,8 @@ static int scan_proc_maps(int (*cb)(const struct map_entry*, void*), void* ctx) 
             }
         }
     }
-    if (!stopped && !overflow && line_len > 0) {
-        line[line_len] = '\0';
-        struct map_entry entry;
-        if (parse_maps_line(line, &entry) && cb(&entry, ctx)) stopped = 1;
+    if (!stopped && !overflow && line_len > 0 && dispatch_maps_line(line, line_len, cb, ctx)) {
+        stopped = 1;
     }
 
 done:
@@ -264,8 +252,13 @@ struct path_query {
 
 static int match_program_path(const struct map_entry* entry, void* ctx) {
     struct path_query* q = (struct path_query*)ctx;
-    if (entry->lo != q->target_lo || entry->offset != q->target_off || !entry->path) return 0;
-    if (entry->path[0] != '/') return 0;
+    if (!entry->path || entry->path[0] != '/') return 0;
+    if (q->target_lo < entry->lo || q->target_lo >= entry->hi) return 0;
+    uintptr_t mapped_off = 0;
+    if (__builtin_add_overflow(entry->offset, q->target_lo - entry->lo, &mapped_off) ||
+        mapped_off != q->target_off) {
+        return 0;
+    }
     const size_t len = strlen(entry->path);
     if (len == 0 || len >= q->room) return 0;
     memcpy(q->out, entry->path, len + 1);
@@ -278,39 +271,10 @@ static int find_program_path(uintptr_t target_lo, uintptr_t target_off, char* ou
     return scan_proc_maps(match_program_path, &q);
 }
 
-struct vma_query {
-    uintptr_t lo;
-    uintptr_t hi;
-    int readable;
-    int writable;
-    int executable;
-};
-
-static int match_vma(const struct map_entry* entry, void* ctx) {
-    struct vma_query* q = (struct vma_query*)ctx;
-    if (q->lo >= entry->lo && q->hi <= entry->hi) {
-        q->readable = entry->readable;
-        q->writable = entry->writable;
-        q->executable = entry->executable;
-        return 1;
-    }
-    return 0;
-}
-
-static int find_vma_perms(uintptr_t addr, size_t size, int* readable, int* writable, int* executable) {
-    uintptr_t end = 0;
-    if (__builtin_add_overflow(addr, size, &end)) return 0;
-    struct vma_query q = {addr, end, 0, 0, 0};
-    if (!scan_proc_maps(match_vma, &q)) return 0;
-    *readable = q.readable;
-    *writable = q.writable;
-    *executable = q.executable;
-    return 1;
-}
-
 struct vma_range_query {
     uintptr_t cursor;
     uintptr_t end;
+    int writable;
     int bad;
 };
 
@@ -321,15 +285,18 @@ static int match_vma_readable_nonexec(const struct map_entry* entry, void* ctx) 
         q->bad = 1;
         return 1;
     }
+    q->writable &= entry->writable;
     q->cursor = entry->hi;
     return q->cursor >= q->end;
 }
 
-static int vma_range_readable_nonexec(uintptr_t addr, size_t size) {
+static int vma_range_readable_nonexec(uintptr_t addr, size_t size, int* writable_out) {
     uintptr_t end = 0;
     if (size == 0 || __builtin_add_overflow(addr, size, &end)) return 0;
-    struct vma_range_query q = {addr, end, 0};
-    return scan_proc_maps(match_vma_readable_nonexec, &q) && !q.bad && q.cursor >= q.end;
+    struct vma_range_query q = {addr, end, 1, 0};
+    if (!scan_proc_maps(match_vma_readable_nonexec, &q) || q.bad || q.cursor < q.end) return 0;
+    if (writable_out) *writable_out = q.writable;
+    return 1;
 }
 
 static int range_ok(size_t total, size_t offset, size_t size) {
@@ -361,61 +328,74 @@ static int find_symbols(const char* path, struct found_syms* out_syms) {
     close(fd);
     if (file == MAP_FAILED) return 0;
 
-    const Elf64_Ehdr* eh = (const Elf64_Ehdr*)file;
-    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0 ||
-        eh->e_ident[EI_CLASS] != ELFCLASS64 ||
-        eh->e_ident[EI_DATA] != ELFDATA2LSB ||
-        eh->e_shentsize != sizeof(Elf64_Shdr) ||
-        eh->e_shoff == 0 ||
-        ((size_t)eh->e_shoff % _Alignof(Elf64_Shdr)) != 0) {
+    Elf64_Ehdr eh;
+    memcpy(&eh, file, sizeof eh);
+    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+        eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+        eh.e_ident[EI_DATA] != ELFDATA2LSB ||
+        eh.e_shentsize != sizeof(Elf64_Shdr) ||
+        eh.e_shoff == 0) {
         goto out;
     }
-    size_t shnum = eh->e_shnum;
-    if (shnum == 0 && range_ok(file_size, (size_t)eh->e_shoff, sizeof(Elf64_Shdr))) {
-        shnum = (size_t)((const Elf64_Shdr*)(file + eh->e_shoff))->sh_size;
+    const size_t shoff = (size_t)eh.e_shoff;
+    size_t shnum = eh.e_shnum;
+    if (shnum == 0 && range_ok(file_size, shoff, sizeof(Elf64_Shdr))) {
+        Elf64_Shdr sh0;
+        memcpy(&sh0, file + shoff, sizeof sh0);
+        shnum = (size_t)sh0.sh_size;
     }
     size_t sh_table_size = 0;
     if (shnum == 0 ||
         __builtin_mul_overflow(shnum, sizeof(Elf64_Shdr), &sh_table_size) ||
-        !range_ok(file_size, (size_t)eh->e_shoff, sh_table_size)) {
+        !range_ok(file_size, shoff, sh_table_size)) {
         goto out;
     }
 
-    const Elf64_Shdr* sh = (const Elf64_Shdr*)(file + eh->e_shoff);
     for (size_t s = 0; s < shnum; s++) {
-        if (sh[s].sh_type != SHT_SYMTAB) continue;
-        if (sh[s].sh_link >= shnum || sh[s].sh_entsize != sizeof(Elf64_Sym)) continue;
-        if (((size_t)sh[s].sh_offset % _Alignof(Elf64_Sym)) != 0) continue;
-        const Elf64_Shdr* str_sh = &sh[sh[s].sh_link];
-        if (str_sh->sh_type != SHT_STRTAB) continue;
-        if (!range_ok(file_size, (size_t)sh[s].sh_offset, (size_t)sh[s].sh_size) ||
-            !range_ok(file_size, (size_t)str_sh->sh_offset, (size_t)str_sh->sh_size)) {
+        Elf64_Shdr sh;
+        memcpy(&sh, file + shoff + s * sizeof sh, sizeof sh);
+        if (sh.sh_type != SHT_SYMTAB) continue;
+        if (sh.sh_link >= shnum || sh.sh_entsize != sizeof(Elf64_Sym)) continue;
+        Elf64_Shdr str_sh;
+        memcpy(&str_sh, file + shoff + (size_t)sh.sh_link * sizeof str_sh, sizeof str_sh);
+        if (str_sh.sh_type != SHT_STRTAB) continue;
+        if (!range_ok(file_size, (size_t)sh.sh_offset, (size_t)sh.sh_size) ||
+            !range_ok(file_size, (size_t)str_sh.sh_offset, (size_t)str_sh.sh_size)) {
             continue;
         }
-        const Elf64_Sym* syms = (const Elf64_Sym*)(file + sh[s].sh_offset);
-        const char* names = (const char*)(file + str_sh->sh_offset);
-        const size_t str_size = (size_t)str_sh->sh_size;
-        const size_t count = (size_t)sh[s].sh_size / sizeof(Elf64_Sym);
+        const uint8_t* sym_base = file + (size_t)sh.sh_offset;
+        const char* names = (const char*)(file + (size_t)str_sh.sh_offset);
+        const size_t str_size = (size_t)str_sh.sh_size;
+        const int strtab_nul = str_size > 0 && names[str_size - 1] == '\0';
+        const size_t count = (size_t)sh.sh_size / sizeof(Elf64_Sym);
         for (size_t i = 0; i < count && !(out_syms->has_vtable && out_syms->has_unlock && out_syms->has_set_stat); i++) {
-            if (syms[i].st_shndx == SHN_UNDEF || syms[i].st_shndx >= SHN_LORESERVE || syms[i].st_value == 0) {
+            Elf64_Sym sym;
+            memcpy(&sym, sym_base + i * sizeof sym, sizeof sym);
+            if (sym.st_shndx == SHN_UNDEF ||
+                (sym.st_shndx >= SHN_LORESERVE && sym.st_shndx != SHN_XINDEX) ||
+                sym.st_value == 0) {
                 continue;
             }
-            const size_t name_off = syms[i].st_name;
+            const unsigned char type = ELF64_ST_TYPE(sym.st_info);
+            const int want_vtable = !out_syms->has_vtable && type == STT_OBJECT && sym.st_size >= 3 * sizeof(uintptr_t);
+            const int want_unlock = !out_syms->has_unlock && type == STT_FUNC;
+            const int want_set_stat = !out_syms->has_set_stat && type == STT_FUNC;
+            if (!want_vtable && !want_unlock && !want_set_stat) continue;
+
+            const size_t name_off = sym.st_name;
             if (name_off >= str_size) continue;
             const char* name = names + name_off;
-            if (!memchr(name, '\0', str_size - name_off)) continue;
-            if (!out_syms->has_vtable && ELF64_ST_TYPE(syms[i].st_info) == STT_OBJECT &&
-                syms[i].st_size >= 3 * sizeof(uintptr_t) && strcmp(name, VTABLE_SYM) == 0) {
-                out_syms->vtable_va = (uintptr_t)syms[i].st_value;
-                out_syms->vtable_size = (size_t)syms[i].st_size;
+            if (!strtab_nul && !memchr(name, '\0', str_size - name_off)) continue;
+
+            if (want_vtable && strcmp(name, VTABLE_SYM) == 0) {
+                out_syms->vtable_va = (uintptr_t)sym.st_value;
+                out_syms->vtable_size = (size_t)sym.st_size;
                 out_syms->has_vtable = 1;
-            } else if (!out_syms->has_unlock && ELF64_ST_TYPE(syms[i].st_info) == STT_FUNC &&
-                       strcmp(name, UNLOCK_SYM) == 0) {
-                out_syms->unlock_va = (uintptr_t)syms[i].st_value;
+            } else if (want_unlock && strcmp(name, UNLOCK_SYM) == 0) {
+                out_syms->unlock_va = (uintptr_t)sym.st_value;
                 out_syms->has_unlock = 1;
-            } else if (!out_syms->has_set_stat && ELF64_ST_TYPE(syms[i].st_info) == STT_FUNC &&
-                       strcmp(name, SET_STAT_SYM) == 0) {
-                out_syms->set_stat_va = (uintptr_t)syms[i].st_value;
+            } else if (want_set_stat && strcmp(name, SET_STAT_SYM) == 0) {
+                out_syms->set_stat_va = (uintptr_t)sym.st_value;
                 out_syms->has_set_stat = 1;
             }
         }
@@ -447,64 +427,54 @@ static int patch_vtable_slot(
     if (matches != 1) return 0;
 
     const uintptr_t slot_addr = (uintptr_t)&slots[hit];
-    int r = 0, w = 0, x = 0;
-    if (!find_vma_perms(slot_addr, sizeof(uintptr_t), &r, &w, &x) || !r || x) {
+    int w = 0;
+    if (!vma_range_readable_nonexec(slot_addr, sizeof(uintptr_t), &w)) {
         fprintf(stderr, "Steam achievements: unexpected vtable slot permissions\n");
         return 0;
     }
 
+    // Aligned uintptr_t slots never cross a page boundary; only toggle permissions if the kernel mapped the page
+    // read-only, keeping partial-page RELRO tail pages (e.g. 4 KB RELRO on a 16 KB page device) writable.
     const uintptr_t page_lo = slot_addr & ~(page - 1);
-    const uintptr_t page_hi = (slot_addr + sizeof(uintptr_t) + page - 1) & ~(page - 1);
-    // Only toggle permissions if the kernel actually mapped the page read-only; this keeps partial-page RELRO
-    // tail pages (e.g. 4 KB-aligned RELRO on a 16 KB page device sharing .data/.got.plt) writable.
-    if (!w && mprotect((void*)page_lo, (size_t)(page_hi - page_lo), PROT_READ | PROT_WRITE) != 0) {
+    if (!w && mprotect((void*)page_lo, (size_t)page, PROT_READ | PROT_WRITE) != 0) {
         fprintf(stderr, "Steam achievements: mprotect RW failed: %s\n", strerror(errno));
         return 0;
     }
     __atomic_store_n(&slots[hit], replacement, __ATOMIC_RELEASE);
-    if (!w && mprotect((void*)page_lo, (size_t)(page_hi - page_lo), PROT_READ) != 0) {
+    if (!w && mprotect((void*)page_lo, (size_t)page, PROT_READ) != 0) {
         fprintf(stderr, "Steam achievements: mprotect RO failed: %s\n", strerror(errno));
     }
     if (out_slot) *out_slot = hit;
     return 1;
 }
 
-static int install_hook(void) {
+static void install_hook(void) {
     const long sc_page = sysconf(_SC_PAGESIZE);
-    if (sc_page <= 0) return 0;
+    if (sc_page <= 0) return;
     const uintptr_t page = (uintptr_t)sc_page;
 
     struct main_obj obj = {0};
     dl_iterate_phdr(first_object, &obj);
-    if (!obj.found || !obj.has_load) return 0;
+    if (!obj.has_load) return;
 
-    uintptr_t load_addr = 0;
-    if (__builtin_add_overflow(obj.base, obj.first_load_va, &load_addr)) return 0;
-    const uintptr_t load_lo = load_addr & ~(page - 1);
+    const uintptr_t load_lo = (obj.base + obj.first_load_va) & ~(page - 1);
     const uintptr_t load_off = obj.first_load_off & ~(page - 1);
 
     char path[PATH_MAX];
-    if (!find_program_path(load_lo, load_off, path, sizeof path)) return 0;
+    if (!find_program_path(load_lo, load_off, path, sizeof path)) return;
 
     struct found_syms syms;
     if (!find_symbols(path, &syms)) {
         fprintf(stderr, "Steam achievements: symbols not found in %s\n", path);
-        return 0;
+        return;
     }
 
-    uintptr_t vtable_addr = 0, vtable_end = 0, unlock_target = 0;
-    if (__builtin_add_overflow(obj.base, syms.vtable_va, &vtable_addr) ||
-        __builtin_add_overflow(vtable_addr, syms.vtable_size, &vtable_end) ||
-        __builtin_add_overflow(obj.base, syms.unlock_va, &unlock_target) ||
-        (vtable_addr & (sizeof(uintptr_t) - 1)) != 0) {
-        fprintf(stderr, "Steam achievements: invalid vtable bounds in %s\n", path);
-        return 0;
-    }
-    (void)vtable_end;
-
-    if (!vma_range_readable_nonexec(vtable_addr, syms.vtable_size)) {
+    const uintptr_t vtable_addr = obj.base + syms.vtable_va;
+    const uintptr_t unlock_target = obj.base + syms.unlock_va;
+    if ((vtable_addr & (sizeof(uintptr_t) - 1)) != 0 ||
+        !vma_range_readable_nonexec(vtable_addr, syms.vtable_size, NULL)) {
         fprintf(stderr, "Steam achievements: vtable VMA not readable non-exec\n");
-        return 0;
+        return;
     }
 
     uintptr_t* slots = (uintptr_t*)vtable_addr;
@@ -518,37 +488,34 @@ static int install_hook(void) {
             page,
             &unlock_slot)) {
         fprintf(stderr, "Steam achievements: unlockAchievement slot not found in vtable\n");
-        return 0;
+        return;
     }
     fprintf(stderr, "Steam achievements: hooked SteamContextInterface::unlockAchievement (slot %zu)\n", unlock_slot);
 
     if (syms.has_set_stat && syms.set_stat_va != syms.unlock_va) {
-        uintptr_t set_stat_target = 0;
         size_t stat_slot = 0;
-        if (!__builtin_add_overflow(obj.base, syms.set_stat_va, &set_stat_target) &&
-            patch_vtable_slot(
+        if (patch_vtable_slot(
                 slots,
                 nslots,
-                set_stat_target,
+                obj.base + syms.set_stat_va,
                 (uintptr_t)&hook_set_stat,
                 page,
                 &stat_slot)) {
             fprintf(stderr, "Steam achievements: hooked SteamContextInterface::setStat (slot %zu)\n", stat_slot);
         }
     }
-    return 1;
 }
 
 __attribute__((constructor)) static void start(void) {
     const char* path = getenv(PF_STEAM_SOCKET_ENV);
     if (!path || !*path) return;
     const size_t len = strlen(path);
-    if (len >= sizeof sock_path) {
+    if (len >= sizeof sock_addr.un.sun_path) {
         fprintf(stderr, "Steam achievements: socket path too long\n");
         return;
     }
-    memcpy(sock_path, path, len + 1);
-    if (install_hook()) {
-        __atomic_store_n(&enabled, 1, __ATOMIC_RELEASE);
-    }
+    sock_addr.un.sun_family = AF_UNIX;
+    memcpy(sock_addr.un.sun_path, path, len + 1);
+    sock_addrlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
+    install_hook();
 }

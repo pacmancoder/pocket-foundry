@@ -55,6 +55,8 @@ object Keystore : Vault {
 class SteamState(private val file: File, private val vault: Vault = Keystore) {
     class Account(val name: String, val token: String)
 
+    private val lock = Any()
+
     @Volatile var lastAccount: String? = null
         private set
     @Volatile var account: Account? = null
@@ -87,7 +89,7 @@ class SteamState(private val file: File, private val vault: Vault = Keystore) {
                 it.optString("guard").ifEmpty { null }?.let(vault::open)?.let { guard -> keepGuard(name, guard) }
                 Account(name, vault.open(it.optString("token")) ?: return@let null)
             }
-            lastAccount = json.optString("lastAccount").ifEmpty { null } ?: account?.name ?: savedAccountName
+            lastAccount = account?.name ?: json.optString("lastAccount").ifEmpty { null } ?: savedAccountName
             loginId = json.optInt("loginId")
             lastSync = json.optLong("lastSync")
             load(synced, json.optJSONObject("synced"))
@@ -107,13 +109,13 @@ class SteamState(private val file: File, private val vault: Vault = Keystore) {
         into.keys -= clashes
     }
 
-    fun guard(name: String): String? = guards[name.lowercase()]
+    fun guard(name: String): String? = synchronized(lock) { guards[name.lowercase()] }
 
-    fun keepGuard(name: String, guard: String) {
+    fun keepGuard(name: String, guard: String) = synchronized(lock) {
         guards[name.lowercase()] = guard
     }
 
-    fun save() {
+    fun save() = synchronized(lock) {
         val json = JSONObject()
             .put("loginId", loginId)
             .put("lastSync", lastSync)
@@ -128,8 +130,25 @@ class SteamState(private val file: File, private val vault: Vault = Keystore) {
         part.renameTo(file)
     }
 
+    /**
+     * Records a signed-in [account] and optional [guard]. When switching from a different previous account
+     * (including after `SignInAgain`), clears the previous account's sync history and returns `true`.
+     */
+    fun signIn(account: Account, guard: String? = null): Boolean = synchronized(lock) {
+        val switched = lastAccount != null && !lastAccount.equals(account.name, ignoreCase = true)
+        if (switched) {
+            lastSync = 0
+            synced.clear()
+            syncedCloud.clear()
+        }
+        this.account = account
+        guard?.let { guards[account.name.lowercase()] = it }
+        save()
+        switched
+    }
+
     /** Another account's saves are another history. */
-    fun signOut() {
+    fun signOut() = synchronized(lock) {
         account = null
         lastAccount = null
         lastSync = 0

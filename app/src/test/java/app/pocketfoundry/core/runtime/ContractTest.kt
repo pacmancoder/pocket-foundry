@@ -237,9 +237,9 @@ class ContractTest {
         val hook = read("runtime/programs/pocketfoundry-steam.c")
         val build = read("runtime/programs/build-programs.sh")
         assertEquals(SteamAchievementBridge.SOCKET_ENV, string(define(header, "PF_STEAM_SOCKET_ENV")))
-        assertEquals(128, define(header, "PF_STEAM_MAX_ID_LEN").toInt())
-        assertEquals(1, define(header, "PF_STEAM_UNLOCK_PREFIX_SIZE").toInt())
-        assertEquals(5, define(header, "PF_STEAM_STAT_PREFIX_SIZE").toInt())
+        assertEquals(SteamAchievementBridge.MAX_ID_LEN, define(header, "PF_STEAM_MAX_ID_LEN").toInt())
+        assertEquals(SteamAchievementBridge.UNLOCK_PREFIX_SIZE, define(header, "PF_STEAM_UNLOCK_PREFIX_SIZE").toInt())
+        assertEquals(SteamAchievementBridge.STAT_PREFIX_SIZE, define(header, "PF_STEAM_STAT_PREFIX_SIZE").toInt())
         assertEquals(SteamAchievementBridge.HEADER_SIZE, define(header, "PF_STEAM_HEADER_SIZE").toInt())
         assertEquals(SteamAchievementBridge.MAX_BODY_LEN, define(header, "PF_STEAM_MAX_BODY_LEN").toInt())
         assertEquals(SteamAchievementBridge.EVENT_UNLOCK, define(header, "PF_STEAM_EVENT_UNLOCK").toInt())
@@ -264,11 +264,12 @@ class ContractTest {
                 writeText("""
                     #include <stdio.h>
                     #include <stdint.h>
+                    #include <stdlib.h>
                     #include <string.h>
                     #include "${header.path}"
 
                     static void emit(const uint8_t* buf, size_t n) {
-                        if (n == 0) { fprintf(stderr, "encode failed\n"); return; }
+                        if (n == 0) { fprintf(stderr, "encode failed\n"); exit(1); }
                         fwrite(buf, 1, n, stdout);
                     }
 
@@ -284,8 +285,14 @@ class ContractTest {
                         too_long[PF_STEAM_MAX_ID_LEN + 1] = '\0';
                         if (pf_steam_encode_unlock(buf, sizeof buf, "", 0) != 0) return 2;
                         if (pf_steam_encode_unlock(buf, sizeof buf, too_long, PF_STEAM_MAX_ID_LEN + 1) != 0) return 3;
-                        if (pf_steam_encode_stat(buf, sizeof buf, "", 0, 1) != 0) return 4;
-                        if (pf_steam_encode_stat(buf, sizeof buf, too_long, PF_STEAM_MAX_ID_LEN + 1, 1) != 0) return 5;
+                        if (pf_steam_encode_unlock(NULL, sizeof buf, a, strlen(a)) != 0) return 4;
+                        if (pf_steam_encode_unlock(buf, sizeof buf, NULL, 1) != 0) return 5;
+                        if (pf_steam_encode_unlock(buf, 3, a, strlen(a)) != 0) return 6;
+                        if (pf_steam_encode_stat(buf, sizeof buf, "", 0, 1) != 0) return 7;
+                        if (pf_steam_encode_stat(buf, sizeof buf, too_long, PF_STEAM_MAX_ID_LEN + 1, 1) != 0) return 8;
+                        if (pf_steam_encode_stat(NULL, sizeof buf, a, strlen(a), 1) != 0) return 9;
+                        if (pf_steam_encode_stat(buf, sizeof buf, NULL, 1, 1) != 0) return 10;
+                        if (pf_steam_encode_stat(buf, 7, a, strlen(a), 1) != 0) return 11;
                         const char* s1 = "electronic-circuits-production-overall";
                         const char* s2 = "neg-stat";
                         const char* s3 = "max-stat";
@@ -307,7 +314,9 @@ class ContractTest {
             assertEquals("Compile failed:\n$compileOut", 0, compile.waitFor())
             val raw = ProcessBuilder(bin.path).start().let { p ->
                 val bytes = p.inputStream.readBytes()
-                assertEquals(0, p.waitFor())
+                val err = p.errorStream.bufferedReader().readText()
+                assertEquals("wire binary failed:\n$err", 0, p.waitFor())
+                assertEquals("", err)
                 bytes
             }
             val input = raw.inputStream()
@@ -371,7 +380,9 @@ class ContractTest {
                     #include <string.h>
                     #include <unistd.h>
 
+                    #ifndef NO_SET_STAT
                     void set_stat_stub(void* self, const char* name, int value) __asm__("_ZN21SteamContextInterface7setStatEPKci");
+                    #endif
                     void unlock_stub(void* self, const char* name) __asm__("_ZN21SteamContextInterface17unlockAchievementEPKc");
 
                     #ifdef RW_VTABLE
@@ -389,21 +400,28 @@ class ContractTest {
                     static int writable_data_counter = 1;
                     extern void* const steam_vtable[31] __asm__("_ZTV21SteamContextInterface");
                     void* const steam_vtable[31] = {
+                        #ifdef DUP_UNLOCK_SLOT
+                        [20] = (void*)unlock_stub,
+                        #endif
+                        #ifndef NO_SET_STAT
                         [21] = (void*)set_stat_stub,
+                        #endif
                         [22] = (void*)unlock_stub,
                     };
                     #endif
 
+                    #ifndef NO_SET_STAT
                     void set_stat_stub(void* self, const char* name, int value) {
                         (void)self;
                         writable_data_counter += 1;
-                        printf("STAT:%s=%d:data=%d\n", name, value, writable_data_counter);
+                        printf("STAT:%s=%d:data=%d\n", name ? name : "(null)", value, writable_data_counter);
                     }
+                    #endif
 
                     void unlock_stub(void* self, const char* name) {
                         (void)self;
                         writable_data_counter += 1;
-                        printf("STUB:%s:data=%d\n", name, writable_data_counter);
+                        printf("STUB:%s:data=%d\n", name ? name : "(null)", writable_data_counter);
                     }
 
                     typedef void (*unlock_fn)(void*, const char*);
@@ -423,7 +441,6 @@ class ContractTest {
                         free(mem);
 
                         void* const* volatile vt = &steam_vtable[2];
-                        stat_fn sfn = (stat_fn)vt[19];
                         unlock_fn ufn = (unlock_fn)vt[20];
                         errno = EAGAIN;
                         ufn((void*)&vt, "getting-on-track");
@@ -431,12 +448,25 @@ class ContractTest {
                             fprintf(stderr, "unlockAchievement clobbered errno: %d\n", errno);
                             return 11;
                         }
+                        // Invalid IDs must be rejected silently without emitting frames or clobbering errno.
+                        #ifndef DUP_UNLOCK_SLOT
+                        char too_long[130];
+                        memset(too_long, 'a', 129);
+                        too_long[129] = '\0';
+                        ufn((void*)&vt, NULL);
+                        ufn((void*)&vt, "");
+                        ufn((void*)&vt, "bad/id");
+                        ufn((void*)&vt, too_long);
+                        #endif
+                        #ifndef NO_SET_STAT
+                        stat_fn sfn = (stat_fn)vt[19];
                         errno = EAGAIN;
                         sfn((void*)&vt, "electronic-circuits-production-overall", 1234);
                         if (errno != EAGAIN) {
                             fprintf(stderr, "setStat clobbered errno: %d\n", errno);
                             return 12;
                         }
+                        #endif
                         ufn((void*)&vt, "lazy-bastard");
                         writable_data_counter += 10;
                         printf("FINAL_DATA:%d\n", writable_data_counter);
@@ -450,6 +480,10 @@ class ContractTest {
             runChecked(listOf("cc", "-O2", "-fno-pie", "-no-pie", "-o", mockNoPie.path, mockSrc.path))
             val mockRw = File(dir, "mock-rw")
             runChecked(listOf("cc", "-O2", "-DRW_VTABLE", "-fPIE", "-pie", "-Wl,-z,relro,-z,now", "-o", mockRw.path, mockSrc.path))
+            val mockUnlockOnly = File(dir, "mock-unlock-only")
+            runChecked(listOf("cc", "-O2", "-DNO_SET_STAT", "-fPIE", "-pie", "-Wl,-z,relro,-z,now", "-o", mockUnlockOnly.path, mockSrc.path))
+            val mockDupSlot = File(dir, "mock-dup-slot")
+            runChecked(listOf("cc", "-O2", "-DDUP_UNLOCK_SLOT", "-fPIE", "-pie", "-Wl,-z,relro,-z,now", "-o", mockDupSlot.path, mockSrc.path))
 
             val unrelatedSrc = File(dir, "unrelated.c").apply { writeText("int main(void) { return 0; }\n") }
             val unrelatedBin = File(dir, "unrelated")
@@ -505,7 +539,8 @@ class ContractTest {
                 val output = try {
                     runChecked(listOf(bin.path), env, removeEnv).also {
                         if (expectedCount > 0) assertTrue("Timed out waiting for events: $received", latch.await(5, TimeUnit.SECONDS))
-                        else Thread.sleep(50)
+                        // Drain any unexpected extra connection queued before child exit.
+                        if (server != null) Thread.sleep(20)
                     }
                 } finally {
                     server?.close()
@@ -522,20 +557,28 @@ class ContractTest {
                 SteamAchievementBridge.Event.Unlock("lazy-bastard"),
             )
 
-            // PIE RELRO binary: replaces stub vtable slots directly (does not invoke original stubs) and preserves errno.
-            val (pieOut, pieEvents) = runScenario(mockPie, so.path, expectedCount = 3)
-            assertTrue(pieOut, !pieOut.contains("STUB:") && !pieOut.contains("STAT:") && pieOut.contains("FINAL_DATA:11"))
-            assertEquals(expectedEvents, pieEvents)
+            // PIE RELRO, non-PIE .rodata, and writable same-page vtable binaries all hook cleanly and filter invalid IDs.
+            for (bin in listOf(mockPie, mockNoPie, mockRw)) {
+                val (out, events) = runScenario(bin, so.path, expectedCount = 3)
+                assertTrue(out, !out.contains("STUB:") && !out.contains("STAT:") && out.contains("FINAL_DATA:11"))
+                assertEquals(bin.name, expectedEvents, events)
+            }
 
-            // non-PIE ET_EXEC binary with vtable in .rodata.
-            val (noPieOut, noPieEvents) = runScenario(mockNoPie, so.path, expectedCount = 3)
-            assertTrue(noPieOut, !noPieOut.contains("STUB:") && !noPieOut.contains("STAT:") && noPieOut.contains("FINAL_DATA:11"))
-            assertEquals(expectedEvents, noPieEvents)
+            // Binary exporting unlockAchievement without setStat hooks unlockAchievement cleanly.
+            val (unlockOnlyOut, unlockOnlyEvents) = runScenario(mockUnlockOnly, so.path, expectedCount = 2)
+            assertTrue(unlockOnlyOut, !unlockOnlyOut.contains("STUB:") && unlockOnlyOut.contains("FINAL_DATA:11"))
+            assertEquals(
+                listOf(
+                    SteamAchievementBridge.Event.Unlock("getting-on-track"),
+                    SteamAchievementBridge.Event.Unlock("lazy-bastard"),
+                ),
+                unlockOnlyEvents,
+            )
 
-            // Writable vtable sharing the exact same OS page as writable .data counter (guards partial-page RELRO skip).
-            val (rwOut, rwEvents) = runScenario(mockRw, so.path, expectedCount = 3)
-            assertTrue(rwOut, !rwOut.contains("STUB:") && !rwOut.contains("STAT:") && rwOut.contains("FINAL_DATA:11"))
-            assertEquals(expectedEvents, rwEvents)
+            // ICF duplicate vtable slot (matches > 1) refuses to patch ambiguous slots, leaving stubs intact.
+            val (dupOut, dupEvents) = runScenario(mockDupSlot, so.path)
+            assertTrue(dupOut, dupOut.contains("STUB:getting-on-track") && dupOut.contains("FINAL_DATA:14"))
+            assertTrue(dupEvents.isEmpty())
 
             // Co-preload with ACTIVE libpocketfoundry-cold.so in BOTH orders.
             val coldEnv = mapOf(
@@ -554,10 +597,12 @@ class ContractTest {
             val (missOut, _) = runScenario(mockPie, so.path, socketOverride = missingSock)
             assertTrue(missOut, !missOut.contains("STUB:") && missOut.contains("FINAL_DATA:11"))
 
-            // Unset socket env disables hook, leaving original stubs intact.
-            val (unsetOut, unsetEvents) = runScenario(mockPie, so.path, useSocket = false)
-            assertTrue(unsetOut, unsetOut.contains("STUB:getting-on-track") && unsetOut.contains("FINAL_DATA:14"))
-            assertTrue(unsetEvents.isEmpty())
+            // Unset, empty, or overlong socket env disables hook, leaving original stubs intact.
+            for (badOverride in listOf(null, "", "/" + "a".repeat(120))) {
+                val (disabledOut, disabledEvents) = runScenario(mockPie, so.path, socketOverride = badOverride, useSocket = false)
+                assertTrue(disabledOut, disabledOut.contains("STUB:getting-on-track") && disabledOut.contains("FINAL_DATA:18"))
+                assertTrue(disabledEvents.isEmpty())
+            }
 
             // Unrelated binary with no SteamContextInterface stays untouched.
             val (_, unrelatedEvents) = runScenario(unrelatedBin, so.path)

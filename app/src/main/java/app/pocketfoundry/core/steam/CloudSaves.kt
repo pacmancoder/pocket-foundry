@@ -8,8 +8,10 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /** Kind of Factorio file synced via Steam Cloud. */
-enum class CloudFileType {
-    SAVE, BLUEPRINT, ACHIEVEMENT;
+enum class CloudFileType(val backups: String? = null) {
+    SAVE,
+    BLUEPRINT(CloudBlueprints.BACKUPS),
+    ACHIEVEMENT(CloudAchievements.BACKUPS);
 
     val isGameFile get() = this != SAVE
 }
@@ -23,10 +25,9 @@ data class CloudSave(
     val size: Long,
     val type: CloudFileType = CloudSaves.fileType(name),
 ) {
-    val title get() = CloudBlueprints.titleOrNull(name) ?: CloudAchievements.titleOrNull(name) ?: name.removeSuffix(".zip")
+    val title get() = CloudSaves.title(name)
     val autosave get() = type == CloudFileType.SAVE && name.startsWith("_autosave", ignoreCase = true)
     val isBlueprint get() = type == CloudFileType.BLUEPRINT
-    val isAchievement get() = type == CloudFileType.ACHIEVEMENT
     val isGameFile get() = type.isGameFile
 }
 
@@ -43,6 +44,9 @@ object CloudSaves {
 
     /** Where a save goes up when Steam has none to copy the place from: Windows', as the PC client's own. */
     const val FOLDER = "%WinAppDataRoaming%Factorio/saves/"
+
+    fun title(name: String): String =
+        CloudBlueprints.titleOrNull(name) ?: CloudAchievements.titleOrNull(name) ?: name.removeSuffix(".zip")
 
     fun fileType(name: String): CloudFileType = when {
         CloudBlueprints.isBlueprint(name) -> CloudFileType.BLUEPRINT

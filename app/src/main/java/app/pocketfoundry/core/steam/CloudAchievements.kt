@@ -18,8 +18,6 @@ object CloudAchievements {
     const val MODDED_TITLE = "Modded achievements"
 
     const val BACKUPS = "achievement-backups"
-    const val PHONE = CloudSaves.PHONE
-    const val STEAM = CloudSaves.STEAM
 
     /** Returns [FILE] or [MODDED_FILE] if Steam Cloud [path] is a Factorio achievement file, or null otherwise. */
     fun localName(path: String): String? = when (CloudSaves.remoteName(path)) {
@@ -28,8 +26,7 @@ object CloudAchievements {
         else -> null
     }
 
-    fun isAchievementFile(name: String): Boolean =
-        name.equals(FILE, ignoreCase = true) || name.equals(MODDED_FILE, ignoreCase = true)
+    fun isAchievementFile(name: String): Boolean = titleOrNull(name) != null
 
     fun titleOrNull(name: String): String? = when {
         name.equals(FILE, ignoreCase = true) -> TITLE
@@ -54,6 +51,6 @@ object CloudAchievements {
     }
 
     fun keep(gameData: File, file: File) {
-        CloudSaves.copyBackup(file, backup(gameData, file.name, PHONE, file.lastModified()))
+        CloudSaves.copyBackup(file, backup(gameData, file.name, CloudSaves.PHONE, file.lastModified()))
     }
 }

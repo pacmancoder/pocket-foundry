@@ -89,8 +89,7 @@ object AchievementQueue {
         partFile(queue).delete()
     }
 
-    private fun isValidToken(value: String): Boolean =
-        value.isNotEmpty() && !value.startsWith(STAT_PREFIX) && value.none { it == '=' || it <= ' ' }
+    private fun isValidToken(value: String): Boolean = value.matches(SteamAchievementBridge.ID_PATTERN)
 
     private fun partFile(queue: File) = File(queue.path + ".part")
 
@@ -117,6 +116,13 @@ object AchievementQueue {
         }.getOrNull()
     }
 
+    private fun writeSynced(target: File, bytes: ByteArray) {
+        FileOutputStream(target).use { out ->
+            out.write(bytes)
+            out.fd.sync()
+        }
+    }
+
     private fun writeLocked(queue: File, pending: Pending) {
         if (pending.isEmpty) {
             queue.delete()
@@ -132,20 +138,14 @@ object AchievementQueue {
         queue.parentFile?.mkdirs()
         val part = partFile(queue)
         try {
-            FileOutputStream(part).use { out ->
-                out.write(bytes)
-                out.fd.sync()
-            }
+            writeSynced(part, bytes)
         } catch (e: Throwable) {
             part.delete()
             throw e
         }
         if (!part.renameTo(queue)) {
             try {
-                FileOutputStream(queue).use { out ->
-                    out.write(bytes)
-                    out.fd.sync()
-                }
+                writeSynced(queue, bytes)
             } finally {
                 part.delete()
             }

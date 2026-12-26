@@ -67,7 +67,8 @@ class Paths(val files: File, nativeLibs: File) {
     val atlasCacheNames = File(gameData, "atlas-cache.dat.astc")
     val saves = File(gameData, "saves")
     val mods = File(gameData, "mods")
-    val achievementsQueue = File(files, "pocketfoundry-achievements.queue")
+    /** Out of backups alongside steam.json so reinstalls can't restore another account's queued unlocks. */
+    val achievementsQueue = File(files.parentFile, "no_backup/pocketfoundry-achievements.queue")
 
     val drivers = File(files, "drivers")
     val catalog = File(files, "catalog.json")

@@ -64,7 +64,7 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
      */
     private class Put(val file: File, val path: String, val name: String, val sha: String,
                       val localSha: String = sha, val type: CloudFileType = CloudFileType.SAVE) {
-        val title get() = CloudBlueprints.titleOrNull(name) ?: CloudAchievements.titleOrNull(name) ?: name.removeSuffix(".zip")
+        val title get() = CloudSaves.title(name)
     }
 
     private val service = steam.unified.createService(Cloud::class.java)
@@ -75,23 +75,16 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
      * [onProgress] has no fraction for a wait of no known length.
      */
     fun run(picks: Map<String, Pick>, limit: Long?, onProgress: (String, Float?) -> Unit): Result {
-        var achievementsUnlocked: List<String> = emptyList()
-        var achievementWarning: String? = null
-        val queue = achievementsQueue
-        if (queue != null) {
-            if (!AchievementQueue.read(queue).isEmpty) {
-                onProgress("Syncing Steam achievements", null)
-            }
-            val outcome = runCatching {
+        val achievements = achievementsQueue?.let { queue ->
+            if (!AchievementQueue.read(queue).isEmpty) onProgress("Syncing Steam achievements", null)
+            runCatching {
                 AchievementSync.flushQueue(queue, steam, cancel)
             }.getOrElse { e ->
                 if (cancel.asked || e is SteamOffline || e is SteamRefused) throw e
                 Log.w(TAG, "Steam achievement flush failed", e)
                 AchievementSync.Outcome(emptyList(), warning = "Couldn't unlock Steam achievements (${e.message ?: "error"}).")
             }
-            achievementsUnlocked = outcome.unlocked
-            achievementWarning = outcome.warning
-        }
+        } ?: AchievementSync.Outcome(emptyList())
         onProgress("Checking Steam Cloud", null)
         val list = AppFileChangeList(call(service.getAppFileChangelist(
             CCloud_GetAppFileChangelist_Request.newBuilder().setAppid(FACTORIO).setSyncedChangeNumber(0).build()
@@ -103,36 +96,26 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
                 val path = Paths.get(prefix, file.filename).toString()
                 file to path
             }
-        val cloud = persisted
+        fun cloudFiles(type: CloudFileType, localName: (String) -> String?): List<CloudSave> = persisted
             .mapNotNull { (file, path) ->
-                CloudSaves.saveName(path)?.let {
-                    CloudSave(it, path, CloudSaves.hex(file.shaFile), file.timestamp.time, file.rawFileSize.toUInt().toLong(),
-                              CloudFileType.SAVE)
+                localName(path)?.let {
+                    CloudSave(it, path, CloudSaves.hex(file.shaFile), file.timestamp.time, file.rawFileSize.toUInt().toLong(), type)
                 }
             }
             .groupBy { CloudSaves.key(it.name) }.values.map { same -> same.maxBy { it.time } }
-        val cloudBlueprint = persisted
-            .mapNotNull { (file, path) ->
-                CloudBlueprints.localName(path)?.let {
-                    CloudSave(it, path, CloudSaves.hex(file.shaFile), file.timestamp.time, file.rawFileSize.toUInt().toLong(),
-                              CloudFileType.BLUEPRINT)
-                }
-            }
-            .maxByOrNull { it.time }
-        val cloudAchievements = persisted
-            .mapNotNull { (file, path) ->
-                CloudAchievements.localName(path)?.let {
-                    CloudSave(it, path, CloudSaves.hex(file.shaFile), file.timestamp.time, file.rawFileSize.toUInt().toLong(),
-                              CloudFileType.ACHIEVEMENT)
-                }
-            }
-            .groupBy { CloudSaves.key(it.name) }.values.map { same -> same.maxBy { it.time } }
+
+        val cloud = cloudFiles(CloudFileType.SAVE, CloudSaves::saveName)
+        val cloudBlueprint = cloudFiles(CloudFileType.BLUEPRINT, CloudBlueprints::localName).singleOrNull()
+        val cloudAchievements = cloudFiles(CloudFileType.ACHIEVEMENT, CloudAchievements::localName)
             .associateBy { CloudSaves.key(it.name) }
 
         saves.listFiles { file -> file.name.startsWith(PART) }?.forEach { it.delete() }
-        gameData?.listFiles { file -> file.name.startsWith(PART) || file.name.startsWith(BP_UPLOAD) }?.forEach { it.delete() }
-        gameData?.let { File(it, CloudAchievements.BACKUPS) }
-            ?.listFiles { file -> file.name.startsWith(PART) }?.forEach { it.delete() }
+        gameData?.let { dir ->
+            dir.listFiles { file -> file.name.startsWith(PART) || file.name.startsWith(BP_UPLOAD) }?.forEach { it.delete() }
+            for (backups in CloudFileType.entries.mapNotNull { it.backups }) {
+                File(dir, backups).listFiles { file -> file.name.startsWith(PART) }?.forEach { it.delete() }
+            }
+        }
         val phone = saves.listFiles().orEmpty().filter { it.isFile && CloudSaves.isSave(it.name) }
             .associateBy { CloudSaves.key(it.name) }
         // Where the PC keeps its saves, so a new one lands next to them.
@@ -227,16 +210,9 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
                     get += save to mine.file
                     if (mine.type.isGameFile) keepPhones += mine
                 }
-                Pick.PHONE -> when (mine.type) {
-                    CloudFileType.BLUEPRINT -> {
-                        toPack += mine
-                        keepSteams += save
-                    }
-                    CloudFileType.ACHIEVEMENT -> {
-                        put += mine
-                        keepSteams += save
-                    }
-                    CloudFileType.SAVE -> put += mine
+                Pick.PHONE -> {
+                    if (mine.type == CloudFileType.BLUEPRINT) toPack += mine else put += mine
+                    if (mine.type.isGameFile) keepSteams += save
                 }
                 Pick.LATER -> later += Conflict(save, mine.file)
             }
@@ -266,7 +242,7 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
                 for (save in keepSteams) {
                     val backup = when (save.type) {
                         CloudFileType.BLUEPRINT -> CloudBlueprints.backup(gameData, CloudBlueprints.STEAM, save.time)
-                        CloudFileType.ACHIEVEMENT -> CloudAchievements.backup(gameData, save.name, CloudAchievements.STEAM, save.time)
+                        CloudFileType.ACHIEVEMENT -> CloudAchievements.backup(gameData, save.name, CloudSaves.STEAM, save.time)
                         CloudFileType.SAVE -> continue
                     }
                     bring(save, backup) { onProgress("Keeping Steam's ${save.title.lowercase(Locale.ROOT)}", null) }
@@ -279,7 +255,7 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
                 download(save, target) { moved -> onProgress("Downloading ${save.title}", (done + moved) / total) }
                 done += save.size
             }
-            return Result(get.map { it.first.title }, sent.map { it.title }, later, achievementsUnlocked, achievementWarning)
+            return Result(get.map { it.first.title }, sent.map { it.title }, later, achievements.unlocked, achievements.warning)
         } finally {
             tempUploads.forEach { it.delete() }
         }

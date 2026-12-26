@@ -133,12 +133,13 @@ object SteamSync {
             checkedSaves = savesNow(app)
             result.exceptionOrNull()?.takeUnless { now.cancel.asked }?.let { Log.w(TAG, "Steam Cloud sync", it) }
             val ended = if (now.cancel.asked) Status.NotChecked else result.fold(::ended, ::ended)
-            if (ended == Status.SignInAgain) {
+            val wasSignedIn = state.account != null
+            if (ended == Status.SignInAgain && wasSignedIn) {
                 state.account = null
                 state.save()
             }
             if (ended == Status.Offline) tellWhenOnline(app)
-            status = ended
+            status = if (!wasSignedIn) Status.SignedOut else ended
             if (!now.cancel.asked && state.account != null && ended != Status.SignInAgain && ended != Status.Offline) {
                 SteamAchievementBridge.resumeDeferred(app)
             }
@@ -177,18 +178,14 @@ object SteamSync {
 
     private fun savesNow(context: Context): List<String> {
         val paths = Paths(context)
-        val saves = Saves.all(paths).map { "${it.name}:${it.length()}:${it.lastModified()}" }
-        val blueprints = listOfNotNull(CloudBlueprints.localFile(paths.gameData))
-            .map { "${it.name}:${it.length()}:${it.lastModified()}" }
-        val achievements = CloudAchievements.localFiles(paths.gameData)
-            .map { "${it.name}:${it.length()}:${it.lastModified()}" }
-        val queue = if (Settings(context).steamAchievements) {
-            paths.achievementsQueue.takeIf { it.isFile && it.length() > 0L }
-                ?.let { listOf("${it.name}:${it.length()}:${it.lastModified()}") }.orEmpty()
-        } else {
-            emptyList()
-        }
-        return saves + blueprints + achievements + queue
+        return buildList {
+            addAll(Saves.all(paths))
+            CloudBlueprints.localFile(paths.gameData)?.let(::add)
+            addAll(CloudAchievements.localFiles(paths.gameData))
+            if (Settings(context).steamAchievements) {
+                paths.achievementsQueue.takeIf { it.isFile && it.length() > 0L }?.let(::add)
+            }
+        }.map { "${it.name}:${it.length()}:${it.lastModified()}" }
     }
 
     private fun metered(context: Context) = context.getSystemService(ConnectivityManager::class.java).isActiveNetworkMetered

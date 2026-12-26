@@ -54,25 +54,18 @@ internal object GameEnvironment {
     }
 
     /** Merges environment maps while concatenating distinct `LD_PRELOAD` entries in order. */
-    internal fun mergeEnvironment(
-        base: Map<String, String>,
-        vararg extras: Map<String, String>,
-    ): Map<String, String> {
+    internal fun mergeEnvironment(vararg maps: Map<String, String>): Map<String, String> {
         val merged = LinkedHashMap<String, String>()
         val preloads = LinkedHashSet<String>()
-        fun absorb(map: Map<String, String>) {
+        for (map in maps) {
             for ((key, value) in map) {
                 if (key == LD_PRELOAD) {
-                    value.split(LD_PRELOAD_SEPARATORS)
-                        .filter { it.isNotEmpty() }
-                        .forEach(preloads::add)
+                    value.split(LD_PRELOAD_SEPARATORS).filter { it.isNotEmpty() }.forEach(preloads::add)
                 } else {
                     merged[key] = value
                 }
             }
         }
-        absorb(base)
-        for (extra in extras) absorb(extra)
         if (preloads.isNotEmpty()) merged[LD_PRELOAD] = preloads.joinToString(":")
         return merged
     }

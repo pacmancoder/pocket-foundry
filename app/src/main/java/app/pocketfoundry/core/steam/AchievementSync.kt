@@ -35,7 +35,7 @@ object AchievementSync {
         val achievementUpdates: List<Pair<Int, Int>>,
         val statUpdates: List<Pair<Int, Int>>,
         val unlocked: List<String>,
-        val appliedStats: Map<String, Int>,
+        val alreadyUnlocked: List<String>,
         val completedStats: Set<String>,
         val missingFromSchema: List<String>,
         val missingStatsFromSchema: List<String>,
@@ -93,80 +93,45 @@ object AchievementSync {
         val pending = AchievementQueue.read(queueFile)
         if (pending.isEmpty) return Outcome(emptyList())
 
-        cancel.check()
-        var snapshot = fetch()
-        if (snapshot.result != EResult.OK) {
-            log(true, "getUserStats failed: ${snapshot.result}")
-            return Outcome(emptyList(), warning = "Couldn't check Steam achievements (${snapshot.result}).")
-        }
-
-        var locations = achievementLocations(snapshot.schemaKeyValues)
-        var statDefs = statDefinitions(snapshot.schemaKeyValues)
-        if (locations.isEmpty()) {
-            log(true, "Steam returned an empty achievement schema; preserving queue")
-            return Outcome(emptyList(), warning = EMPTY_SCHEMA_WARNING)
-        }
-
-        val alreadyUnlocked = unlockedIds(locations, snapshot.achievementBlocks, snapshot.stats)
-        val dropAchievements = ArrayList<String>()
-        val remainingAchievements = ArrayList<String>()
-        for (id in pending.achievements) {
-            if (id !in locations) {
-                log(true, "Achievement '$id' not found in Steam schema; removing from queue")
-                dropAchievements += id
-            } else if (id in alreadyUnlocked) {
-                dropAchievements += id
-            } else {
-                remainingAchievements += id
-            }
-        }
-        val dropStats = LinkedHashMap<String, Int>()
-        val remainingStats = LinkedHashMap<String, Int>()
-        for ((name, value) in pending.stats) {
-            val def = statDefs[name]
-            if (def == null || !def.isInt || !def.clientWritable) {
-                log(true, "Stat '$name' not writable in Steam schema; removing from queue")
-                dropStats[name] = value
-            } else {
-                remainingStats[name] = value
-            }
-        }
-        if (dropAchievements.isNotEmpty() || dropStats.isNotEmpty()) {
-            AchievementQueue.remove(queueFile, dropAchievements, dropStats)
-        }
-        if (remainingAchievements.isEmpty() && remainingStats.isEmpty()) return Outcome(emptyList())
-
         // Retry once if Steam says our stats CRC went stale between fetch and store.
         repeat(2) { attempt ->
             cancel.check()
-            if (attempt > 0) {
-                snapshot = fetch()
-                if (snapshot.result != EResult.OK) {
-                    log(true, "getUserStats retry failed: ${snapshot.result}")
-                    return Outcome(emptyList(), warning = "Couldn't check Steam achievements (${snapshot.result}).")
-                }
-                locations = achievementLocations(snapshot.schemaKeyValues)
-                statDefs = statDefinitions(snapshot.schemaKeyValues)
-                if (locations.isEmpty()) {
-                    log(true, "Steam returned an empty achievement schema on retry; preserving queue")
-                    return Outcome(emptyList(), warning = EMPTY_SCHEMA_WARNING)
-                }
+            val snapshot = fetch()
+            if (snapshot.result != EResult.OK) {
+                log(true, "getUserStats failed: ${snapshot.result}")
+                return Outcome(emptyList(), warning = "Couldn't check Steam achievements (${snapshot.result}).")
+            }
+            val locations = achievementLocations(snapshot.schemaKeyValues)
+            val statDefs = statDefinitions(snapshot.schemaKeyValues)
+            if (locations.isEmpty()) {
+                log(true, "Steam returned an empty achievement schema; preserving queue")
+                return Outcome(emptyList(), warning = EMPTY_SCHEMA_WARNING)
             }
 
             val plan = plan(
-                toUnlock = remainingAchievements,
-                statInputs = remainingStats,
+                toUnlock = pending.achievements,
+                statInputs = pending.stats,
                 locations = locations,
                 statDefs = statDefs,
                 blocks = snapshot.achievementBlocks,
                 stats = snapshot.stats,
             )
+            for (id in plan.missingFromSchema) {
+                log(true, "Achievement '$id' not found in Steam schema; removing from queue")
+            }
+            for (name in plan.missingStatsFromSchema) {
+                log(true, "Stat '$name' not writable in Steam schema; removing from queue")
+            }
+            val dropAchievementsNow = plan.missingFromSchema + plan.alreadyUnlocked
+            val dropStatsNow = pending.stats.filterKeys { it in plan.missingStatsFromSchema || it in plan.completedStats }
             if (plan.updates.isEmpty()) {
-                AchievementQueue.remove(queueFile, remainingAchievements, remainingStats.filterKeys { it in plan.completedStats })
+                AchievementQueue.remove(queueFile, dropAchievementsNow, dropStatsNow)
                 return Outcome(emptyList())
             }
 
             var response = store(snapshot.crcStats, plan.updates)
+            val initialResult = response.result
+            val initialStatsOutOfDate = response.statsOutOfDate
             var achievementsOnlyRetry = false
             if (response.result != EResult.OK &&
                 !(response.statsOutOfDate && attempt == 0) &&
@@ -184,27 +149,24 @@ object AchievementSync {
                     if (failedStats.isNotEmpty()) {
                         log(true, "storeUserStats failedValidation=$failedStats")
                     }
-                    val removableAchievements = remainingAchievements.filter { id ->
-                        val statId = locations[id]?.statId
-                        statId == null || statId !in failedStats
+                    val removableAchievements = dropAchievementsNow + plan.unlocked.filter { id ->
+                        locations[id]?.statId !in failedStats
                     }
-                    val removableStats = if (achievementsOnlyRetry) {
-                        emptyMap()
-                    } else {
-                        remainingStats.filter { (name, _) ->
-                            val statId = statDefs[name]?.statId
-                            // Remove rejected stats so they don't loop forever; keep maxChange-capped stats queued.
-                            statId == null || statId in failedStats || name in plan.completedStats
-                        }
+                    val attemptedStatIds = plan.statUpdates.mapTo(HashSet()) { it.first }
+                    val dropInvalidStats = achievementsOnlyRetry &&
+                        initialResult == EResult.InvalidParam &&
+                        !initialStatsOutOfDate
+                    val removableStats = pending.stats.filterKeys { name ->
+                        val statId = statDefs[name]?.statId
+                        name in plan.missingStatsFromSchema ||
+                            (dropInvalidStats && statId in attemptedStatIds) ||
+                            (!achievementsOnlyRetry && (statId in failedStats || name in plan.completedStats))
                     }
                     AchievementQueue.remove(queueFile, removableAchievements, removableStats)
-                    val confirmedIds = plan.unlocked.filter { id ->
-                        val statId = locations[id]?.statId
-                        statId != null && statId !in failedStats
-                    }
+                    val confirmedIds = plan.unlocked.filter { locations[it]?.statId !in failedStats }
                     val names = confirmedIds.map { id -> locations[id]?.displayName ?: id }
                     val failedAchievement = plan.unlocked.any { locations[it]?.statId in failedStats }
-                    val failedStat = !achievementsOnlyRetry && remainingStats.keys.any { statDefs[it]?.statId in failedStats }
+                    val failedStat = !achievementsOnlyRetry && pending.stats.keys.any { statDefs[it]?.statId in failedStats }
                     val warning = when {
                         failedAchievement -> "Some Steam achievements couldn't be validated and will be retried."
                         achievementsOnlyRetry -> "Unlocked achievements on Steam, but couldn't update achievement stats."
@@ -218,6 +180,18 @@ object AchievementSync {
                 }
                 else -> {
                     log(true, "storeUserStats failed: ${response.result} (failedValidation=${response.failedValidation})")
+                    val invalidStatIds = if (response.result == EResult.InvalidParam &&
+                        !response.statsOutOfDate &&
+                        plan.achievementUpdates.isEmpty()
+                    ) {
+                        plan.statUpdates.mapTo(HashSet()) { it.first }
+                    } else {
+                        emptySet()
+                    }
+                    val removableStats = pending.stats.filterKeys { name ->
+                        name in plan.missingStatsFromSchema || statDefs[name]?.statId in invalidStatIds
+                    }
+                    AchievementQueue.remove(queueFile, dropAchievementsNow, removableStats)
                     val action = if (plan.achievementUpdates.isEmpty()) "update Steam achievement stats" else "unlock Steam achievements"
                     return Outcome(emptyList(), warning = "Couldn't $action (${response.result}).")
                 }
@@ -320,10 +294,10 @@ object AchievementSync {
         val blockMasks = currentBlockMasks(locations, blocks, stats)
         val updatedMasks = LinkedHashMap<Int, Int>()
         val unlocked = ArrayList<String>()
+        val alreadyUnlocked = ArrayList<String>()
         val missing = ArrayList<String>()
         val statValuesById = stats.associate { it.statId to it.statValue }
         val updatedStatValues = LinkedHashMap<Int, Int>()
-        val appliedStats = LinkedHashMap<String, Int>()
         val completedStats = LinkedHashSet<String>()
         val missingStats = ArrayList<String>()
 
@@ -338,18 +312,12 @@ object AchievementSync {
             var candidate = desiredRaw
             def.minValue?.let { if (candidate < it) candidate = it }
             def.maxValue?.let { if (candidate > it) candidate = it }
-            if (def.incrementOnly && candidate <= current) {
-                if (recordApplied) {
-                    appliedStats[name] = current
-                    completedStats += name
-                }
+            if ((def.incrementOnly || !recordApplied) && candidate <= current) {
+                if (recordApplied) completedStats += name
                 return
             }
             if (candidate == current) {
-                if (recordApplied) {
-                    appliedStats[name] = candidate
-                    completedStats += name
-                }
+                if (recordApplied) completedStats += name
                 return
             }
             val delta = candidate.toLong() - baseline.toLong()
@@ -357,13 +325,22 @@ object AchievementSync {
             val capped = maxChange != null && kotlin.math.abs(delta) > maxChange
             if (capped) {
                 if (!recordApplied) return
-                candidate = if (delta > 0) (baseline.toLong() + maxChange).toInt() else (baseline.toLong() - maxChange).toInt()
+                val stepped = if (delta > 0) baseline.toLong() + maxChange else baseline.toLong() - maxChange
+                val outOfRange = stepped < Int.MIN_VALUE || stepped > Int.MAX_VALUE ||
+                    (def.minValue != null && stepped < def.minValue) ||
+                    (def.maxValue != null && stepped > def.maxValue)
+                if (outOfRange) {
+                    completedStats += name
+                    return
+                }
+                candidate = stepped.toInt()
+                if ((def.incrementOnly && candidate <= current) || candidate == current) {
+                    completedStats += name
+                    return
+                }
             }
             updatedStatValues[def.statId] = candidate
-            if (recordApplied) {
-                appliedStats[name] = candidate
-                if (!capped) completedStats += name
-            }
+            if (recordApplied && !capped) completedStats += name
         }
 
         // Apply explicit stat inputs before achievement progress links so an older lower stat never overwrites maxVal.
@@ -382,23 +359,23 @@ object AchievementSync {
             if ((currentMask and bit) == 0) {
                 updatedMasks[loc.statId] = currentMask or bit
                 unlocked += id
-                loc.progress?.let { link ->
-                    val currentVal = updatedStatValues[statDefs[link.statName]?.statId]
-                        ?: statDefs[link.statName]?.let { statValuesById[it.statId] }
-                        ?: 0
-                    if (link.maxVal > currentVal) applyStat(link.statName, link.maxVal, recordApplied = false)
-                }
+                loc.progress?.let { link -> applyStat(link.statName, link.maxVal, recordApplied = false) }
+            } else {
+                alreadyUnlocked += id
             }
         }
 
         val achievementUpdates = updatedMasks.entries.map { (statId, mask) -> statId to mask }
         val statUpdates = updatedStatValues.entries.map { (statId, value) -> statId to value }
-        return Plan(achievementUpdates, statUpdates, unlocked, appliedStats, completedStats, missing, missingStats)
+        return Plan(achievementUpdates, statUpdates, unlocked, alreadyUnlocked, completedStats, missing, missingStats)
     }
 
     private fun parseProgressLink(progressNode: KeyValue): ProgressLink? {
         if (progressNode == KeyValue.INVALID) return null
-        val operand = progressNode["value"]["operand1"].value?.takeIf { it.isNotBlank() } ?: return null
+        val valueNode = progressNode["value"]
+        val operation = valueNode["operation"].value?.trim()
+        if (!operation.isNullOrEmpty() && !operation.equals("statvalue", ignoreCase = true)) return null
+        val operand = valueNode["operand1"].value?.takeIf { it.isNotBlank() } ?: return null
         val maxVal = parseSchemaInt(progressNode["max_val"].value) ?: return null
         return ProgressLink(operand, maxVal)
     }

@@ -236,7 +236,7 @@ class AchievementSyncTest {
         assertEquals(listOf("unknown-ach"), plan.missingFromSchema)
         assertEquals(listOf("server-only", "float-stat"), plan.missingStatsFromSchema)
 
-        // Explicit stat inputs clamp to maxChange, record candidate (not desiredRaw), and keep capped stats uncompleted.
+        // Explicit stat inputs clamp to maxChange and keep capped stats uncompleted.
         val statPlan = AchievementSync.plan(
             toUnlock = emptyList(),
             schemaKeyValues = schema(),
@@ -246,7 +246,6 @@ class AchievementSyncTest {
         )
         assertTrue(statPlan.achievementUpdates.isEmpty())
         assertEquals(listOf(11 to 300), statPlan.statUpdates)
-        assertEquals(mapOf("circuits" to 500, "capped-stat" to 300), statPlan.appliedStats)
         assertEquals(setOf("circuits"), statPlan.completedStats)
 
         // Float-formatted stat bounds and incrementonly parse cleanly, and non-numeric permission fails closed.
@@ -287,10 +286,12 @@ class AchievementSyncTest {
                         children += achievementBit(1, "reach-25-cap", progressOperand = "capped", progressMax = "25")
                         children += achievementBit(2, "reach-40-cap", progressOperand = "capped", progressMax = "40")
                         children += achievementBit(3, "reach-50-cap", progressOperand = "capped", progressMax = "50")
+                        children += achievementBit(4, "reach-clamped", progressOperand = "bounded", progressMax = "200")
                     }
                 }
                 children += intStatDef(30, "counter", incrementOnly = 0)
                 children += intStatDef(31, "capped", maxChange = 20)
+                children += intStatDef(32, "bounded", incrementOnly = 0, min = 100, max = 150, maxChange = 20)
             }
         }
         val linkPlan = AchievementSync.plan(
@@ -301,7 +302,26 @@ class AchievementSyncTest {
             statInputs = mapOf("counter" to 12),
         )
         assertEquals(listOf(30 to 50), linkPlan.statUpdates)
-        assertEquals(mapOf("counter" to 12), linkPlan.appliedStats)
+
+        // ProgressLink never downgrades a non-incrementOnly stat whose current value already exceeds maxValue.
+        val noDowngradePlan = AchievementSync.plan(
+            toUnlock = listOf("reach-clamped"),
+            schemaKeyValues = linkSchema,
+            blocks = emptyList(),
+            stats = listOf(Stats(32, 180)),
+        )
+        assertTrue(noDowngradePlan.statUpdates.isEmpty())
+
+        // maxChange step that would still fall below minValue is skipped instead of emitting an out-of-bounds value.
+        val belowMinPlan = AchievementSync.plan(
+            toUnlock = emptyList(),
+            schemaKeyValues = linkSchema,
+            blocks = emptyList(),
+            stats = listOf(Stats(32, 0)),
+            statInputs = mapOf("bounded" to 150),
+        )
+        assertTrue(belowMinPlan.statUpdates.isEmpty())
+        assertEquals(setOf("bounded"), belowMinPlan.completedStats)
 
         // maxChange is checked against server baseline (10), not in-plan updatedStatValues (30).
         val inputPlusLinkPlan = AchievementSync.plan(
@@ -312,7 +332,6 @@ class AchievementSyncTest {
             statInputs = mapOf("capped" to 100),
         )
         assertEquals(listOf(31 to 30), inputPlusLinkPlan.statUpdates)
-        assertEquals(mapOf("capped" to 30), inputPlusLinkPlan.appliedStats)
 
         // Multiple ProgressLinks on one stat also enforce maxChange against server baseline (10).
         val twoLinksPlan = AchievementSync.plan(
@@ -472,7 +491,7 @@ class AchievementSyncTest {
             assertEquals(listOf(100, 150), sentValues)
             assertTrue(AchievementQueue.read(stepQ).isEmpty)
 
-            // 8. Non-statsOutOfDate failure on combined store retries achievements only and preserves stats.
+            // 8. Transient failure on combined store retries achievements only and preserves stats for next sync.
             val fallbackQ = File(dir, "fallback.queue")
             AchievementQueue.enqueue(fallbackQ, "getting-on-track")
             AchievementQueue.enqueueStat(fallbackQ, "capped-stat", 50)
@@ -482,7 +501,7 @@ class AchievementSyncTest {
                 fetch = { AchievementSync.StatsSnapshot(EResult.OK, crcStats = 5, schemaKeyValues = s) },
                 store = { _, updates ->
                     fallbackCalls += updates
-                    if (fallbackCalls.size == 1) AchievementSync.StoreOutcome(EResult.InvalidParam)
+                    if (fallbackCalls.size == 1) AchievementSync.StoreOutcome(EResult.Busy)
                     else AchievementSync.StoreOutcome(EResult.OK)
                 },
                 cancel = Cancel(),
@@ -496,6 +515,38 @@ class AchievementSyncTest {
             val remaining = AchievementQueue.read(fallbackQ)
             assertTrue(remaining.achievements.isEmpty())
             assertEquals(mapOf("capped-stat" to 50), remaining.stats)
+
+            // 9. Permanent InvalidParam on combined store retries achievements only and drops the rejected stat.
+            val invalidCombinedQ = File(dir, "invalid-combined.queue")
+            AchievementQueue.enqueue(invalidCombinedQ, "getting-on-track")
+            AchievementQueue.enqueueStat(invalidCombinedQ, "capped-stat", 50)
+            var invalidCombinedCalls = 0
+            val invalidCombinedOutcome = AchievementSync.flushQueue(
+                invalidCombinedQ,
+                fetch = { AchievementSync.StatsSnapshot(EResult.OK, crcStats = 6, schemaKeyValues = s) },
+                store = { _, _ ->
+                    invalidCombinedCalls++
+                    if (invalidCombinedCalls == 1) AchievementSync.StoreOutcome(EResult.InvalidParam)
+                    else AchievementSync.StoreOutcome(EResult.OK)
+                },
+                cancel = Cancel(),
+                log = { _, _ -> },
+            )
+            assertEquals(listOf("Getting on track"), invalidCombinedOutcome.unlocked)
+            assertTrue(AchievementQueue.read(invalidCombinedQ).isEmpty)
+
+            // 10. Stat-only InvalidParam (not statsOutOfDate) drops poison stat instead of failing every future sync.
+            val invalidStatQ = File(dir, "invalid-stat.queue")
+            AchievementQueue.enqueueStat(invalidStatQ, "capped-stat", 50)
+            val invalidStatOutcome = AchievementSync.flushQueue(
+                invalidStatQ,
+                fetch = { AchievementSync.StatsSnapshot(EResult.OK, crcStats = 7, schemaKeyValues = s) },
+                store = { _, _ -> AchievementSync.StoreOutcome(EResult.InvalidParam) },
+                cancel = Cancel(),
+                log = { _, _ -> },
+            )
+            assertNotNull(invalidStatOutcome.warning)
+            assertTrue(AchievementQueue.read(invalidStatQ).isEmpty)
         } finally {
             dir.deleteRecursively()
         }

@@ -134,7 +134,7 @@ class SteamAchievementBridgeTest {
             assertTrue(SteamAchievementBridge.hasNonVanillaMods(dir))
             unpacked.deleteRecursively()
 
-            File(dir, "some-mod_1.0.0.zip").writeBytes(byteArrayOf(1))
+            val someModZip = File(dir, "some-mod_1.0.0.zip").apply { writeBytes(byteArrayOf(1)) }
             assertTrue(SteamAchievementBridge.hasNonVanillaMods(dir))
 
             val modList = File(dir, "mod-list.json")
@@ -163,6 +163,9 @@ class SteamAchievementBridgeTest {
             )
             assertTrue(SteamAchievementBridge.hasNonVanillaMods(dir))
 
+            // Remove the mod zip before testing vanilla-only mod-list.json entries.
+            someModZip.delete()
+
             // Leading UTF-8 BOM in vanilla mod-list.json is accepted.
             modList.writeText("\uFEFF" + """{"mods":[{"name":"base","enabled":true}]}""")
             assertFalse(SteamAchievementBridge.hasNonVanillaMods(dir))
@@ -181,6 +184,20 @@ class SteamAchievementBridgeTest {
             assertTrue(SteamAchievementBridge.hasNonVanillaMods(dir))
 
             modList.writeText("not-json")
+            assertTrue(SteamAchievementBridge.hasNonVanillaMods(dir))
+
+            // Disabled mod zip listed in mod-list.json is still vanilla; unlisted mod zip is modded.
+            modList.writeText("""{"mods":[{"name":"base","enabled":true},{"name":"some-mod","enabled":false}]}""")
+            val disabledZip = File(dir, "some-mod_1.2.3.zip").apply { writeBytes(byteArrayOf(1)) }
+            assertFalse(SteamAchievementBridge.hasNonVanillaMods(dir))
+            val unlistedZip = File(dir, "unlisted-mod_0.1.0.zip").apply { writeBytes(byteArrayOf(1)) }
+            assertTrue(SteamAchievementBridge.hasNonVanillaMods(dir))
+            unlistedZip.delete()
+            disabledZip.delete()
+
+            // Corrupt mod-list.json directory fails closed.
+            modList.delete()
+            assertTrue(modList.mkdir())
             assertTrue(SteamAchievementBridge.hasNonVanillaMods(dir))
         } finally {
             dir.deleteRecursively()
@@ -229,6 +246,15 @@ class SteamAchievementBridgeTest {
 
             // Vanilla startup (no mods directory yet).
             assertTrue(
+                SteamAchievementBridge.onFrame(
+                    encodeUnlockBody("getting-on-track"),
+                    paths,
+                    enabled = true,
+                    logs::add,
+                ) { flushes++ }
+            )
+            // Duplicate unlock already in queue does not log or re-schedule a flush.
+            assertFalse(
                 SteamAchievementBridge.onFrame(
                     encodeUnlockBody("getting-on-track"),
                     paths,

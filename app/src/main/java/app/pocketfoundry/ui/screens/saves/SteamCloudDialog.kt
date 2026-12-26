@@ -14,8 +14,6 @@ import android.widget.LinearLayout
 import androidx.core.widget.doAfterTextChanged
 import app.pocketfoundry.LauncherActivity
 import app.pocketfoundry.core.steam.AchievementQueue
-import app.pocketfoundry.core.steam.CloudAchievements
-import app.pocketfoundry.core.steam.CloudBlueprints
 import app.pocketfoundry.core.steam.CloudSaves
 import app.pocketfoundry.core.steam.CloudSync
 import app.pocketfoundry.core.steam.SteamAchievementBridge
@@ -176,21 +174,14 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
         for (view in listOf(name, password, signIn)) view.isEnabled = false
         signIn.text = "Signing in…"
         signingIn = true
-        val previousAccount = state.lastAccount
         val queueFile = Paths(launcher).achievementsQueue
         val guardData = state.guard(account)
         trip({ cancel ->
-            SteamConnection(cancel).also { connection = it }.use { it.signIn(account, secret, guardData, guard) }.also { (signedIn, _) ->
-                if (!cancel.asked && previousAccount != null && !previousAccount.equals(signedIn.name, ignoreCase = true)) {
-                    AchievementQueue.clear(queueFile)
-                }
-            }
+            SteamConnection(cancel).also { connection = it }.use { it.signIn(account, secret, guardData, guard) }
         }) { result ->
             codeAsked = null
             result.onSuccess { (signedIn, newGuard) ->
-                state.account = signedIn
-                newGuard?.let { state.keepGuard(signedIn.name, it) }
-                state.save()
+                if (state.signIn(signedIn, newGuard)) AchievementQueue.clear(queueFile)
                 password.setText("")
                 signingIn = false
                 SteamSync.signedIn(launcher)
@@ -233,9 +224,9 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
     }
 
     private fun showStatus() {
+        if (signingIn) return
         val account = state.account
         if (account == null) {
-            if (signingIn) return
             return showSignIn(if (SteamSync.status == Status.SignInAgain) "Steam signed this phone out. Sign in again." else null)
         }
         this.account.text = account.name
@@ -248,8 +239,8 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
             is Status.Synced -> {
                 val extra = listOfNotNull(autosaveWords(status.result), achievementNote(status.result))
                     .takeIf { it.isNotEmpty() }?.joinToString(" ")
-                told(movedWords(status.result) ?: "Up to date.", extra ?: SYNCS_ITSELF, syncNow)
-                if (status.result.achievementWarning != null) note.setTextColor(Factorio.ERROR)
+                told(movedWords(status.result) ?: "Up to date.", extra ?: SYNCS_ITSELF, syncNow,
+                     error = status.result.achievementWarning != null)
             }
             is Status.Choose -> {
                 val saves = conflicts(status.result)
@@ -261,8 +252,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
                 }
                 val more = listOfNotNull("Both copies stay as they are until you choose.", achievementNote(status.result))
                     .joinToString(" ")
-                told(head, more, choose)
-                if (status.result.achievementWarning != null) note.setTextColor(Factorio.ERROR)
+                told(head, more, choose, error = status.result.achievementWarning != null)
             }
             is Status.Heavy -> told("${status.bytes / 1_000_000} MB is waiting for Wi-Fi.",
                                     "On mobile data, it only syncs up to 20 MB by itself.", syncAnyway)
@@ -275,10 +265,10 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
         }
     }
 
-    private fun told(head: String, more: String, action: View) {
+    private fun told(head: String, more: String, action: View, error: Boolean = false) {
         only(accountBar, headline, note, action)
         headline.text = head
-        note(more)
+        note(more, error = error)
     }
 
     private fun conflicts(result: CloudSync.Result) =
@@ -325,8 +315,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
             }
         val ask = if (save.isGameFile) "Which ${save.title.lowercase(Locale.ROOT)} to keep?" else "Which ${save.title} to keep?"
         host.show(ask, 560, "Later", onDismiss = { mainHandler.post { onPicked(picked) } }) {
-            if (save.isGameFile) {
-                val backups = if (save.isBlueprint) CloudBlueprints.BACKUPS else CloudAchievements.BACKUPS
+            save.type.backups?.let { backups ->
                 message("The one you pick replaces the other.",
                         "The other is kept in Files, in $backups.")
             }
@@ -352,19 +341,23 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
     /** Steam cancels the token too: a copy of it elsewhere stops working. */
     private fun signOut() {
         val account = state.account ?: return showSignIn()
+        val loginId = state.loginId
         stop()
         signingIn = true
         only(accountBar, progress.view)
         signOut.isEnabled = false
         progress.busy("Signing out")
+        val queueFile = Paths(launcher).achievementsQueue
         trip({ cancel ->
             SteamSync.finishWithin(0)
             SteamAchievementBridge.stopWithin(STOPPING_MS)
+            // Clear local credentials before revoking so closing the dialog mid-revoke can't restart keepSynced().
+            AchievementQueue.clear(queueFile)
+            state.signOut()
             try {
-                SteamConnection(cancel).also { connection = it }.use { it.revoke(account, state.loginId) }
+                SteamConnection(cancel).also { connection = it }.use { it.revoke(account, loginId) }
             } finally {
-                AchievementQueue.clear(Paths(launcher).achievementsQueue)
-                state.signOut()
+                mainHandler.post { SteamSync.signedOut() }
             }
         }) { result ->
             name.setText("")

@@ -48,20 +48,20 @@ class CloudAchievementsTest {
         val modded = CloudSave("achievements-modded.dat", "achievements-modded.dat", "bb", time = 1, size = 2)
 
         assertEquals(CloudFileType.SAVE, save.type)
+        assertNull(save.type.backups)
         assertFalse(save.isGameFile)
         assertFalse(save.autosave)
         assertTrue(autosave.autosave)
         assertEquals(CloudFileType.BLUEPRINT, blueprint.type)
+        assertEquals(CloudBlueprints.BACKUPS, blueprint.type.backups)
         assertTrue(blueprint.isBlueprint)
         assertTrue(blueprint.isGameFile)
-        assertFalse(blueprint.isAchievement)
         assertEquals(CloudFileType.ACHIEVEMENT, vanilla.type)
-        assertTrue(vanilla.isAchievement)
+        assertEquals(CloudAchievements.BACKUPS, vanilla.type.backups)
         assertTrue(vanilla.isGameFile)
         assertFalse(vanilla.isBlueprint)
         assertEquals("Achievements", vanilla.title)
         assertEquals(CloudFileType.ACHIEVEMENT, modded.type)
-        assertTrue(modded.isAchievement)
         assertEquals("Modded achievements", modded.title)
     }
 
@@ -91,7 +91,7 @@ class CloudAchievementsTest {
             val saved = Instant.parse("2026-12-22T21:54:22Z").toEpochMilli()
             assertEquals(
                 "achievements-steam-2026-12-22-215422.dat",
-                CloudAchievements.backup(File("/tmp"), "ACHIEVEMENTS.DAT", CloudAchievements.STEAM, saved, ZoneOffset.UTC).name,
+                CloudAchievements.backup(File("/tmp"), "ACHIEVEMENTS.DAT", CloudSaves.STEAM, saved, ZoneOffset.UTC).name,
             )
         } finally {
             Locale.setDefault(previous)
@@ -104,11 +104,11 @@ class CloudAchievementsTest {
             val saved = Instant.parse("2026-12-22T21:54:22Z").toEpochMilli()
             assertEquals(
                 "achievements-steam-2026-12-22-215422.dat",
-                CloudAchievements.backup(dir, CloudAchievements.FILE, CloudAchievements.STEAM, saved, ZoneOffset.UTC).name,
+                CloudAchievements.backup(dir, CloudAchievements.FILE, CloudSaves.STEAM, saved, ZoneOffset.UTC).name,
             )
             assertEquals(
                 "achievements-modded-phone-2026-12-22-215422.dat",
-                CloudAchievements.backup(dir, CloudAchievements.MODDED_FILE, CloudAchievements.PHONE, saved, ZoneOffset.UTC).name,
+                CloudAchievements.backup(dir, CloudAchievements.MODDED_FILE, CloudSaves.PHONE, saved, ZoneOffset.UTC).name,
             )
             val file = File(dir, CloudAchievements.FILE).apply {
                 writeBytes(byteArrayOf(4, 5, 6))
@@ -124,7 +124,7 @@ class CloudAchievementsTest {
         }
     }
 
-    @Test fun `SteamState persists lastAccount across SignInAgain and clears it on signOut`() {
+    @Test fun `SteamState persists lastAccount across SignInAgain, resets sync history on account switch, and clears on signOut`() {
         val dir = Files.createTempDirectory("pf-steam-state").toFile()
         try {
             val file = File(dir, "steam.json")
@@ -133,20 +133,42 @@ class CloudAchievementsTest {
                 override fun open(sealed: String): String? = sealed.removePrefix("enc:").takeIf { sealed.startsWith("enc:") }
             }
             val state = SteamState(file, vault)
-            state.account = SteamState.Account("alice", "tok")
+            assertFalse(state.signIn(SteamState.Account("alice", "tok"), guard = "g1"))
+            state.lastSync = 1234L
+            state.synced["base.zip"] = "sha-a"
+            state.syncedCloud["blueprint-storage-2.dat"] = "sha-bp"
             state.save()
             assertEquals("alice", state.lastAccount)
 
-            // Simulate Status.SignInAgain clearing active account while keeping lastAccount for account-switch detection.
+            // Simulate Status.SignInAgain clearing active account while keeping lastAccount and sync history.
             state.account = null
             state.save()
             val reloaded = SteamState(file, vault)
             assertNull(reloaded.account)
             assertEquals("alice", reloaded.lastAccount)
 
+            // Re-signing into the SAME account (case-insensitive) preserves sync history.
+            assertFalse(reloaded.signIn(SteamState.Account("Alice", "tok2")))
+            assertEquals(1234L, reloaded.lastSync)
+            assertEquals("sha-a", reloaded.synced["base.zip"])
+
+            // Switching to a DIFFERENT account after SignInAgain clears previous sync history so local files aren't overwritten.
+            reloaded.account = null
+            reloaded.save()
+            assertTrue(reloaded.signIn(SteamState.Account("bob", "tok3"), guard = "g2"))
+            assertEquals("bob", reloaded.lastAccount)
+            assertEquals(0L, reloaded.lastSync)
+            assertTrue(reloaded.synced.isEmpty())
+            assertTrue(reloaded.syncedCloud.isEmpty())
+            assertEquals("g2", reloaded.guard("bob"))
+
             reloaded.signOut()
             assertNull(reloaded.lastAccount)
             assertNull(SteamState(file, vault).lastAccount)
+
+            // Active account.name takes precedence over a stale lastAccount field.
+            file.writeText("""{"loginId":1,"lastAccount":"stale","account":{"name":"carol","token":"enc:tok"}}""")
+            assertEquals("carol", SteamState(file, vault).lastAccount)
 
             // Legacy steam.json lacking "lastAccount" still preserves account name when vault decryption fails.
             file.writeText("""{"loginId":1,"account":{"name":"bob","token":"unreadable"}}""")
