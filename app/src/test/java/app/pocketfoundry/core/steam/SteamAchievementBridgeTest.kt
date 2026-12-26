@@ -18,25 +18,23 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class SteamAchievementBridgeTest {
-    private fun encodeUnlockBody(mode: Int, id: String): ByteArray {
+    private fun encodeUnlockBody(id: String): ByteArray {
         val idBytes = id.toByteArray(Charsets.UTF_8)
-        return ByteArray(2 + idBytes.size).apply {
+        return ByteArray(1 + idBytes.size).apply {
             this[0] = SteamAchievementBridge.EVENT_UNLOCK.toByte()
-            this[1] = mode.toByte()
-            System.arraycopy(idBytes, 0, this, 2, idBytes.size)
+            System.arraycopy(idBytes, 0, this, 1, idBytes.size)
         }
     }
 
-    private fun encodeStatBody(mode: Int, name: String, value: Int): ByteArray {
+    private fun encodeStatBody(name: String, value: Int): ByteArray {
         val nameBytes = name.toByteArray(Charsets.UTF_8)
-        return ByteArray(6 + nameBytes.size).apply {
+        return ByteArray(5 + nameBytes.size).apply {
             this[0] = SteamAchievementBridge.EVENT_STAT.toByte()
-            this[1] = mode.toByte()
-            this[2] = (value and 0xFF).toByte()
-            this[3] = ((value ushr 8) and 0xFF).toByte()
-            this[4] = ((value ushr 16) and 0xFF).toByte()
-            this[5] = ((value ushr 24) and 0xFF).toByte()
-            System.arraycopy(nameBytes, 0, this, 6, nameBytes.size)
+            this[1] = (value and 0xFF).toByte()
+            this[2] = ((value ushr 8) and 0xFF).toByte()
+            this[3] = ((value ushr 16) and 0xFF).toByte()
+            this[4] = ((value ushr 24) and 0xFF).toByte()
+            System.arraycopy(nameBytes, 0, this, 5, nameBytes.size)
         }
     }
 
@@ -51,56 +49,51 @@ class SteamAchievementBridgeTest {
 
     @Test fun `parseFrame accepts valid unlock and stat frames and rejects malformed ones`() {
         assertEquals(
-            SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.VANILLA, "getting-on-track"),
-            SteamAchievementBridge.parseFrame(encodeUnlockBody(SteamAchievementBridge.MODE_VANILLA, "getting-on-track")),
+            SteamAchievementBridge.Event.Unlock("getting-on-track"),
+            SteamAchievementBridge.parseFrame(encodeUnlockBody("getting-on-track")),
         )
         assertEquals(
-            SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.MODDED, "lazy-bastard"),
-            SteamAchievementBridge.parseFrame(encodeUnlockBody(SteamAchievementBridge.MODE_MODDED, "lazy-bastard")),
+            SteamAchievementBridge.Event.Unlock("ach_1.2-beta"),
+            SteamAchievementBridge.parseFrame(encodeUnlockBody("ach_1.2-beta")),
         )
         assertEquals(
-            SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.UNKNOWN, "ach_1.2-beta"),
-            SteamAchievementBridge.parseFrame(encodeUnlockBody(SteamAchievementBridge.MODE_UNKNOWN, "ach_1.2-beta")),
+            SteamAchievementBridge.Event.Stat("circuits", 0),
+            SteamAchievementBridge.parseFrame(encodeStatBody("circuits", 0)),
         )
         assertEquals(
-            SteamAchievementBridge.Event.Stat(SteamAchievementBridge.ModMode.VANILLA, "circuits", 0),
-            SteamAchievementBridge.parseFrame(encodeStatBody(SteamAchievementBridge.MODE_VANILLA, "circuits", 0)),
+            SteamAchievementBridge.Event.Stat("circuits", -42),
+            SteamAchievementBridge.parseFrame(encodeStatBody("circuits", -42)),
         )
         assertEquals(
-            SteamAchievementBridge.Event.Stat(SteamAchievementBridge.ModMode.UNKNOWN, "circuits", -42),
-            SteamAchievementBridge.parseFrame(encodeStatBody(SteamAchievementBridge.MODE_UNKNOWN, "circuits", -42)),
+            SteamAchievementBridge.Event.Stat("circuits", Int.MAX_VALUE),
+            SteamAchievementBridge.parseFrame(encodeStatBody("circuits", Int.MAX_VALUE)),
         )
         assertEquals(
-            SteamAchievementBridge.Event.Stat(SteamAchievementBridge.ModMode.MODDED, "circuits", Int.MAX_VALUE),
-            SteamAchievementBridge.parseFrame(encodeStatBody(SteamAchievementBridge.MODE_MODDED, "circuits", Int.MAX_VALUE)),
+            SteamAchievementBridge.Event.Stat("circuits", Int.MIN_VALUE),
+            SteamAchievementBridge.parseFrame(encodeStatBody("circuits", Int.MIN_VALUE)),
         )
         assertEquals(
-            SteamAchievementBridge.Event.Stat(SteamAchievementBridge.ModMode.VANILLA, "circuits", Int.MIN_VALUE),
-            SteamAchievementBridge.parseFrame(encodeStatBody(SteamAchievementBridge.MODE_VANILLA, "circuits", Int.MIN_VALUE)),
-        )
-        assertEquals(
-            SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.VANILLA, "a".repeat(128)),
-            SteamAchievementBridge.parseFrame(encodeUnlockBody(SteamAchievementBridge.MODE_VANILLA, "a".repeat(128))),
+            SteamAchievementBridge.Event.Unlock("a".repeat(128)),
+            SteamAchievementBridge.parseFrame(encodeUnlockBody("a".repeat(128))),
         )
 
         assertNull(SteamAchievementBridge.parseFrame(byteArrayOf()))
-        assertNull(SteamAchievementBridge.parseFrame(byteArrayOf(1, 1)))
-        assertNull(SteamAchievementBridge.parseFrame(encodeUnlockBody(9, "getting-on-track")))
-        assertNull(SteamAchievementBridge.parseFrame(encodeUnlockBody(SteamAchievementBridge.MODE_VANILLA, "")))
-        assertNull(SteamAchievementBridge.parseFrame(encodeUnlockBody(SteamAchievementBridge.MODE_VANILLA, "two words")))
-        assertNull(SteamAchievementBridge.parseFrame(encodeUnlockBody(SteamAchievementBridge.MODE_VANILLA, "bad\tid")))
-        assertNull(SteamAchievementBridge.parseFrame(encodeUnlockBody(SteamAchievementBridge.MODE_VANILLA, "bad!id")))
-        assertNull(SteamAchievementBridge.parseFrame(encodeUnlockBody(SteamAchievementBridge.MODE_VANILLA, "a".repeat(129))))
-        assertNull(SteamAchievementBridge.parseFrame(byteArrayOf(9, 1, 'a'.code.toByte())))
-        assertNull(SteamAchievementBridge.parseFrame(byteArrayOf(SteamAchievementBridge.EVENT_STAT.toByte(), 1, 0, 0, 0, 0)))
-        assertNull(SteamAchievementBridge.parseFrame(encodeStatBody(SteamAchievementBridge.MODE_VANILLA, "bad=name", 5)))
+        assertNull(SteamAchievementBridge.parseFrame(byteArrayOf(SteamAchievementBridge.EVENT_UNLOCK.toByte())))
+        assertNull(SteamAchievementBridge.parseFrame(encodeUnlockBody("")))
+        assertNull(SteamAchievementBridge.parseFrame(encodeUnlockBody("two words")))
+        assertNull(SteamAchievementBridge.parseFrame(encodeUnlockBody("bad\tid")))
+        assertNull(SteamAchievementBridge.parseFrame(encodeUnlockBody("bad!id")))
+        assertNull(SteamAchievementBridge.parseFrame(encodeUnlockBody("a".repeat(129))))
+        assertNull(SteamAchievementBridge.parseFrame(byteArrayOf(9, 'a'.code.toByte())))
+        assertNull(SteamAchievementBridge.parseFrame(byteArrayOf(SteamAchievementBridge.EVENT_STAT.toByte(), 0, 0, 0, 0)))
+        assertNull(SteamAchievementBridge.parseFrame(encodeStatBody("bad=name", 5)))
     }
 
     @Test fun `readFrame handles clean EOF, multiple frames, truncation, and invalid lengths`() {
         assertNull(SteamAchievementBridge.readFrame(ByteArrayInputStream(byteArrayOf())))
 
-        val first = encodeUnlockBody(SteamAchievementBridge.MODE_VANILLA, "getting-on-track")
-        val second = encodeStatBody(SteamAchievementBridge.MODE_VANILLA, "circuits", 1234)
+        val first = encodeUnlockBody("getting-on-track")
+        val second = encodeStatBody("circuits", 1234)
         val stream = ByteArrayInputStream(frame(first) + frame(second))
         assertEquals(first.toList(), SteamAchievementBridge.readFrame(stream)?.toList())
         assertEquals(second.toList(), SteamAchievementBridge.readFrame(stream)?.toList())
@@ -118,7 +111,7 @@ class SteamAchievementBridgeTest {
         } catch (_: EOFException) {
         }
 
-        for (badLen in listOf(0, 1, 2, SteamAchievementBridge.MAX_BODY_LEN + 1)) {
+        for (badLen in listOf(0, 1, SteamAchievementBridge.MAX_BODY_LEN + 1)) {
             try {
                 SteamAchievementBridge.readFrame(ByteArrayInputStream(rawFrameWithLength(badLen)))
                 fail("Expected IOException for invalid length $badLen")
@@ -171,6 +164,23 @@ class SteamAchievementBridgeTest {
             )
             assertTrue(SteamAchievementBridge.hasNonVanillaMods(dir))
 
+            // Leading UTF-8 BOM in vanilla mod-list.json is accepted.
+            modList.writeText("\uFEFF" + """{"mods":[{"name":"base","enabled":true}]}""")
+            assertFalse(SteamAchievementBridge.hasNonVanillaMods(dir))
+
+            // Empty mods list is vanilla; malformed/empty/missing-"mods"/non-object entries fail closed.
+            modList.writeText("""{"mods":[]}""")
+            assertFalse(SteamAchievementBridge.hasNonVanillaMods(dir))
+
+            modList.writeText("""{}""")
+            assertTrue(SteamAchievementBridge.hasNonVanillaMods(dir))
+
+            modList.writeText("")
+            assertTrue(SteamAchievementBridge.hasNonVanillaMods(dir))
+
+            modList.writeText("""{"mods":["not-an-object"]}""")
+            assertTrue(SteamAchievementBridge.hasNonVanillaMods(dir))
+
             modList.writeText("not-json")
             assertTrue(SteamAchievementBridge.hasNonVanillaMods(dir))
         } finally {
@@ -178,28 +188,20 @@ class SteamAchievementBridgeTest {
         }
     }
 
-    @Test fun `processEnvironment and environment enable preload only when toggle is on and library exists`() {
+    @Test fun `environment enables preload only when toggle is on and library exists`() {
         val root = Files.createTempDirectory("pf-steam-env").toFile()
         try {
             val paths = Paths(File(root, "files"), File(root, "lib"))
-            assertEquals(ProcessEnvironment.EMPTY, SteamAchievementBridge.processEnvironment(paths, enabled = false))
-            assertEquals(ProcessEnvironment.EMPTY, SteamAchievementBridge.processEnvironment(paths, enabled = true))
-            assertTrue(SteamAchievementBridge.environment(paths, enabled = true).isEmpty())
+            assertEquals(ProcessEnvironment.EMPTY, SteamAchievementBridge.environment(paths, enabled = false))
+            assertEquals(ProcessEnvironment.EMPTY, SteamAchievementBridge.environment(paths, enabled = true))
 
             paths.steamAchievements.parentFile!!.mkdirs()
             paths.steamAchievements.writeBytes(byteArrayOf(1))
-            assertEquals(ProcessEnvironment.EMPTY, SteamAchievementBridge.processEnvironment(paths, enabled = false))
+            assertEquals(ProcessEnvironment.EMPTY, SteamAchievementBridge.environment(paths, enabled = false))
             assertEquals(
                 ProcessEnvironment(
                     variables = mapOf(SteamAchievementBridge.SOCKET_ENV to paths.steamSocket.path),
                     preloads = listOf(paths.steamAchievements.path),
-                ),
-                SteamAchievementBridge.processEnvironment(paths, enabled = true),
-            )
-            assertEquals(
-                mapOf(
-                    "LD_PRELOAD" to paths.steamAchievements.path,
-                    SteamAchievementBridge.SOCKET_ENV to paths.steamSocket.path,
                 ),
                 SteamAchievementBridge.environment(paths, enabled = true),
             )
@@ -208,7 +210,7 @@ class SteamAchievementBridgeTest {
         }
     }
 
-    @Test fun `onFrame skips disabled or modded events and queues vanilla achievements and stats`() {
+    @Test fun `onFrame re-reads mod-list on every event to reflect mid-session mod syncs`() {
         val root = Files.createTempDirectory("pf-steam-frame").toFile()
         try {
             val paths = Paths(File(root, "files"), File(root, "lib"))
@@ -217,37 +219,19 @@ class SteamAchievementBridgeTest {
 
             assertFalse(
                 SteamAchievementBridge.onFrame(
-                    encodeUnlockBody(SteamAchievementBridge.MODE_VANILLA, "getting-on-track"),
+                    encodeUnlockBody("getting-on-track"),
                     paths,
                     enabled = false,
                     logs::add,
                 ) { flushes++ }
             )
-            assertFalse(
-                SteamAchievementBridge.onFrame(
-                    encodeUnlockBody(SteamAchievementBridge.MODE_MODDED, "lazy-bastard"),
-                    paths,
-                    enabled = true,
-                    logs::add,
-                ) { flushes++ }
-            )
-            assertEquals(1, logs.size)
-            assertFalse(
-                SteamAchievementBridge.onFrame(
-                    encodeStatBody(SteamAchievementBridge.MODE_MODDED, "circuits", 10),
-                    paths,
-                    enabled = true,
-                    logs::add,
-                ) { flushes++ }
-            )
-            // Modded stat skips do not spam screen log.
-            assertEquals(1, logs.size)
             assertTrue(AchievementQueue.read(paths.achievementsQueue).isEmpty)
             assertEquals(0, flushes)
 
+            // Vanilla startup (no mods directory yet).
             assertTrue(
                 SteamAchievementBridge.onFrame(
-                    encodeUnlockBody(SteamAchievementBridge.MODE_VANILLA, "getting-on-track"),
+                    encodeUnlockBody("getting-on-track"),
                     paths,
                     enabled = true,
                     logs::add,
@@ -255,15 +239,7 @@ class SteamAchievementBridgeTest {
             )
             assertTrue(
                 SteamAchievementBridge.onFrame(
-                    encodeUnlockBody(SteamAchievementBridge.MODE_UNKNOWN, "steam-all-the-way"),
-                    paths,
-                    enabled = true,
-                    logs::add,
-                ) { flushes++ }
-            )
-            assertTrue(
-                SteamAchievementBridge.onFrame(
-                    encodeStatBody(SteamAchievementBridge.MODE_VANILLA, "circuits", 500),
+                    encodeStatBody("circuits", 500),
                     paths,
                     enabled = true,
                     logs::add,
@@ -272,7 +248,45 @@ class SteamAchievementBridgeTest {
             // Identical stat value does not re-queue or trigger another flush.
             assertFalse(
                 SteamAchievementBridge.onFrame(
-                    encodeStatBody(SteamAchievementBridge.MODE_VANILLA, "circuits", 500),
+                    encodeStatBody("circuits", 500),
+                    paths,
+                    enabled = true,
+                    logs::add,
+                ) { flushes++ }
+            )
+            assertEquals(2, flushes)
+
+            // Mid-session mod sync enables a non-vanilla mod: subsequent unlocks and stats must be skipped immediately.
+            paths.mods.mkdirs()
+            val modList = File(paths.mods, "mod-list.json")
+            modList.writeText("""{"mods":[{"name":"base","enabled":true},{"name":"bob","enabled":true}]}""")
+            val logsBeforeModded = logs.size
+            assertFalse(
+                SteamAchievementBridge.onFrame(
+                    encodeUnlockBody("modded-test"),
+                    paths,
+                    enabled = true,
+                    logs::add,
+                ) { flushes++ }
+            )
+            assertEquals(logsBeforeModded + 1, logs.size)
+            assertFalse(
+                SteamAchievementBridge.onFrame(
+                    encodeStatBody("circuits", 999),
+                    paths,
+                    enabled = true,
+                    logs::add,
+                ) { flushes++ }
+            )
+            // Modded stat skips do not spam screen log.
+            assertEquals(logsBeforeModded + 1, logs.size)
+            assertEquals(2, flushes)
+
+            // Switching back to vanilla via mod sync re-enables unlocking on the very next event.
+            modList.writeText("""{"mods":[{"name":"base","enabled":true},{"name":"bob","enabled":false}]}""")
+            assertTrue(
+                SteamAchievementBridge.onFrame(
+                    encodeUnlockBody("steam-all-the-way"),
                     paths,
                     enabled = true,
                     logs::add,
@@ -282,38 +296,6 @@ class SteamAchievementBridgeTest {
             assertEquals(listOf("getting-on-track", "steam-all-the-way"), pending.achievements)
             assertEquals(mapOf("circuits" to 500), pending.stats)
             assertEquals(3, flushes)
-
-            paths.mods.mkdirs()
-            File(paths.mods, "mod-list.json").writeText("""{"mods":[{"name":"base","enabled":true},{"name":"bob","enabled":true}]}""")
-            assertFalse(
-                SteamAchievementBridge.onFrame(
-                    encodeUnlockBody(SteamAchievementBridge.MODE_UNKNOWN, "modded-test"),
-                    paths,
-                    enabled = true,
-                    logs::add,
-                ) { flushes++ }
-            )
-            assertFalse(
-                SteamAchievementBridge.onFrame(
-                    encodeStatBody(SteamAchievementBridge.MODE_UNKNOWN, "circuits", 999),
-                    paths,
-                    enabled = true,
-                    logs::add,
-                ) { flushes++ }
-            )
-            // Ground-truth MODE_VANILLA is still accepted even if mod-list.json lists a non-vanilla mod.
-            assertTrue(
-                SteamAchievementBridge.onFrame(
-                    encodeUnlockBody(SteamAchievementBridge.MODE_VANILLA, "vanilla-override"),
-                    paths,
-                    enabled = true,
-                    logs::add,
-                ) { flushes++ }
-            )
-            val afterModded = AchievementQueue.read(paths.achievementsQueue)
-            assertEquals(listOf("getting-on-track", "steam-all-the-way", "vanilla-override"), afterModded.achievements)
-            assertEquals(mapOf("circuits" to 500), afterModded.stats)
-            assertEquals(4, flushes)
         } finally {
             root.deleteRecursively()
         }

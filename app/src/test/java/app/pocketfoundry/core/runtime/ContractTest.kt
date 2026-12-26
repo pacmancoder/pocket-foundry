@@ -40,7 +40,7 @@ import kotlin.io.path.createTempDirectory
 /** C's spacing, line breaks and expressions can change without changing what it does; the names and values can't. */
 class ContractTest {
     private val sdl = read("runtime/sdl/pocketfoundry/SDL_pocketfoundry.c")
-    private val environment = Sdl.environment(Paths(File("/files"), File("/lib")))
+    private val environment = Sdl.environment(Paths(File("/files"), File("/lib"))).variables
 
     private fun read(path: String) = File("../$path").readText()
 
@@ -146,7 +146,7 @@ class ContractTest {
     @Test fun `the X server's settings in the drivers' checkboxes are names Termux X11 reads`() {
         val x11 = File("../third_party/termux-x11/lorie/src/main/cpp/lorie").walk()
             .filter { it.extension in setOf("c", "cpp", "h") }.joinToString("\n") { it.readText() }
-        val names = Catalog.APP_SETTINGS.values.flatten().flatMap { it.env.keys }
+        val names = Catalog.APP_SETTINGS.values.flatten().flatMap { it.env.variables.keys }
         assertTrue(names.isNotEmpty())
         for (name in names) assertCalls(x11, "getenv", name, "Termux:X11's X server")
     }
@@ -227,7 +227,7 @@ class ContractTest {
                             GameEnvironment.GPU_MEMORY)) {
             assertCalls(layer, "getenv", name, "pocketfoundry-low.c")
         }
-        val on = GameEnvironment.layer(emptyMap(), paths, Route.PHONE, low = true).getValue(GameEnvironment.LOW_HALF)
+        val on = GameEnvironment.layer(ProcessEnvironment.EMPTY, paths, Route.PHONE, low = true)[GameEnvironment.LOW_HALF]!!
         assertTrue("pocketfoundry-low.c doesn't take $on for halving",
                    Regex("""strcmp\(\s*\w+\s*,\s*"${Regex.escape(on)}"\s*\)""").containsMatchIn(layer))
     }
@@ -238,15 +238,12 @@ class ContractTest {
         val build = read("runtime/programs/build-programs.sh")
         assertEquals(SteamAchievementBridge.SOCKET_ENV, string(define(header, "PF_STEAM_SOCKET_ENV")))
         assertEquals(128, define(header, "PF_STEAM_MAX_ID_LEN").toInt())
-        assertEquals(2, define(header, "PF_STEAM_UNLOCK_PREFIX_SIZE").toInt())
-        assertEquals(6, define(header, "PF_STEAM_STAT_PREFIX_SIZE").toInt())
+        assertEquals(1, define(header, "PF_STEAM_UNLOCK_PREFIX_SIZE").toInt())
+        assertEquals(5, define(header, "PF_STEAM_STAT_PREFIX_SIZE").toInt())
         assertEquals(SteamAchievementBridge.HEADER_SIZE, define(header, "PF_STEAM_HEADER_SIZE").toInt())
         assertEquals(SteamAchievementBridge.MAX_BODY_LEN, define(header, "PF_STEAM_MAX_BODY_LEN").toInt())
         assertEquals(SteamAchievementBridge.EVENT_UNLOCK, define(header, "PF_STEAM_EVENT_UNLOCK").toInt())
         assertEquals(SteamAchievementBridge.EVENT_STAT, define(header, "PF_STEAM_EVENT_STAT").toInt())
-        assertEquals(SteamAchievementBridge.MODE_UNKNOWN, define(header, "PF_STEAM_MODE_UNKNOWN").toInt())
-        assertEquals(SteamAchievementBridge.MODE_VANILLA, define(header, "PF_STEAM_MODE_VANILLA").toInt())
-        assertEquals(SteamAchievementBridge.MODE_MODDED, define(header, "PF_STEAM_MODE_MODDED").toInt())
         assertTrue("pocketfoundry-steam.c doesn't include pocketfoundry-steam-protocol.h",
                    hook.contains("#include \"pocketfoundry-steam-protocol.h\""))
         assertTrue("pocketfoundry-steam.c doesn't call getenv(PF_STEAM_SOCKET_ENV)",
@@ -278,15 +275,28 @@ class ContractTest {
                     int main(void) {
                         uint8_t buf[PF_STEAM_MAX_FRAME_SIZE];
                         const char* a = "getting-on-track";
+                        const char* one = "a";
+                        char max_id[PF_STEAM_MAX_ID_LEN + 1];
+                        memset(max_id, 'z', PF_STEAM_MAX_ID_LEN);
+                        max_id[PF_STEAM_MAX_ID_LEN] = '\0';
+                        char too_long[PF_STEAM_MAX_ID_LEN + 2];
+                        memset(too_long, 'x', PF_STEAM_MAX_ID_LEN + 1);
+                        too_long[PF_STEAM_MAX_ID_LEN + 1] = '\0';
+                        if (pf_steam_encode_unlock(buf, sizeof buf, "", 0) != 0) return 2;
+                        if (pf_steam_encode_unlock(buf, sizeof buf, too_long, PF_STEAM_MAX_ID_LEN + 1) != 0) return 3;
+                        if (pf_steam_encode_stat(buf, sizeof buf, "", 0, 1) != 0) return 4;
+                        if (pf_steam_encode_stat(buf, sizeof buf, too_long, PF_STEAM_MAX_ID_LEN + 1, 1) != 0) return 5;
                         const char* s1 = "electronic-circuits-production-overall";
                         const char* s2 = "neg-stat";
                         const char* s3 = "max-stat";
                         const char* s4 = "min-stat";
-                        emit(buf, pf_steam_encode_unlock(buf, sizeof buf, PF_STEAM_MODE_VANILLA, a, strlen(a)));
-                        emit(buf, pf_steam_encode_stat(buf, sizeof buf, PF_STEAM_MODE_MODDED, s1, strlen(s1), 10000));
-                        emit(buf, pf_steam_encode_stat(buf, sizeof buf, PF_STEAM_MODE_UNKNOWN, s2, strlen(s2), -42));
-                        emit(buf, pf_steam_encode_stat(buf, sizeof buf, PF_STEAM_MODE_VANILLA, s3, strlen(s3), INT32_MAX));
-                        emit(buf, pf_steam_encode_stat(buf, sizeof buf, PF_STEAM_MODE_VANILLA, s4, strlen(s4), INT32_MIN));
+                        emit(buf, pf_steam_encode_unlock(buf, sizeof buf, a, strlen(a)));
+                        emit(buf, pf_steam_encode_unlock(buf, sizeof buf, one, strlen(one)));
+                        emit(buf, pf_steam_encode_unlock(buf, sizeof buf, max_id, PF_STEAM_MAX_ID_LEN));
+                        emit(buf, pf_steam_encode_stat(buf, sizeof buf, s1, strlen(s1), 10000));
+                        emit(buf, pf_steam_encode_stat(buf, sizeof buf, s2, strlen(s2), -42));
+                        emit(buf, pf_steam_encode_stat(buf, sizeof buf, s3, strlen(s3), INT32_MAX));
+                        emit(buf, pf_steam_encode_stat(buf, sizeof buf, s4, strlen(s4), INT32_MIN));
                         return 0;
                     }
                 """.trimIndent())
@@ -308,15 +318,13 @@ class ContractTest {
             }
             assertEquals(
                 listOf(
-                    SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.VANILLA, "getting-on-track"),
-                    SteamAchievementBridge.Event.Stat(
-                        SteamAchievementBridge.ModMode.MODDED,
-                        "electronic-circuits-production-overall",
-                        10000,
-                    ),
-                    SteamAchievementBridge.Event.Stat(SteamAchievementBridge.ModMode.UNKNOWN, "neg-stat", -42),
-                    SteamAchievementBridge.Event.Stat(SteamAchievementBridge.ModMode.VANILLA, "max-stat", Int.MAX_VALUE),
-                    SteamAchievementBridge.Event.Stat(SteamAchievementBridge.ModMode.VANILLA, "min-stat", Int.MIN_VALUE),
+                    SteamAchievementBridge.Event.Unlock("getting-on-track"),
+                    SteamAchievementBridge.Event.Unlock("a"),
+                    SteamAchievementBridge.Event.Unlock("z".repeat(128)),
+                    SteamAchievementBridge.Event.Stat("electronic-circuits-production-overall", 10000),
+                    SteamAchievementBridge.Event.Stat("neg-stat", -42),
+                    SteamAchievementBridge.Event.Stat("max-stat", Int.MAX_VALUE),
+                    SteamAchievementBridge.Event.Stat("min-stat", Int.MIN_VALUE),
                 ),
                 events,
             )
@@ -349,7 +357,7 @@ class ContractTest {
                 return out
             }
             runChecked(listOf("cc", "-O2", "-Wall", "-Wextra", "-Wshadow", "-Wstrict-aliasing=2", "-Werror", "-fPIC", "-shared",
-                              "-o", so.path, hookSrc.path, "-ldl"))
+                              "-o", so.path, hookSrc.path))
             runChecked(listOf("cc", "-O2", "-fPIC", "-shared", "-fno-omit-frame-pointer", "-ftls-model=initial-exec",
                               "-o", coldSo.path, coldSrc.path, "-ldl", "-lpthread"))
 
@@ -357,12 +365,10 @@ class ContractTest {
                 writeText("""
                     #define _GNU_SOURCE
                     #include <errno.h>
-                    #include <fcntl.h>
                     #include <stdint.h>
                     #include <stdio.h>
                     #include <stdlib.h>
                     #include <string.h>
-                    #include <sys/stat.h>
                     #include <unistd.h>
 
                     void set_stat_stub(void* self, const char* name, int value) __asm__("_ZN21SteamContextInterface7setStatEPKci");
@@ -403,8 +409,7 @@ class ContractTest {
                     typedef void (*unlock_fn)(void*, const char*);
                     typedef void (*stat_fn)(void*, const char*, int);
 
-                    int main(int argc, char** argv) {
-                        if (argc < 2) return 2;
+                    int main(void) {
                         #ifdef RW_VTABLE
                         const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
                         if (((uintptr_t)&steam_vtable[22] & ~(page - 1)) != ((uintptr_t)&writable_data_counter & ~(page - 1))) {
@@ -417,20 +422,6 @@ class ContractTest {
                         memset(mem, 0x5a, 128);
                         free(mem);
 
-                        struct stat st;
-                        struct stat64 st64;
-                        if (strcmp(argv[1], "vanilla") == 0) {
-                            if (stat(argv[2], &st) != 0) return 3;
-                        } else if (strcmp(argv[1], "modded") == 0) {
-                            if (stat(argv[2], &st) != 0) return 4;
-                        } else if (strcmp(argv[1], "lstat-modded") == 0) {
-                            if (lstat(argv[2], &st) != 0) return 10;
-                        } else if (strcmp(argv[1], "sticky-modded") == 0) {
-                            if (fstatat(AT_FDCWD, argv[2], &st, 0) != 0) return 5;
-                            if (stat(argv[3], &st) != 0) return 6;
-                        } else if (strcmp(argv[1], "stat64-vanilla") == 0) {
-                            if (stat64(argv[2], &st64) != 0) return 7;
-                        }
                         void* const* volatile vt = &steam_vtable[2];
                         stat_fn sfn = (stat_fn)vt[19];
                         unlock_fn ufn = (unlock_fn)vt[20];
@@ -440,15 +431,13 @@ class ContractTest {
                             fprintf(stderr, "unlockAchievement clobbered errno: %d\n", errno);
                             return 11;
                         }
-                        if (strcmp(argv[1], "vanilla") == 0) {
-                            errno = EAGAIN;
-                            sfn((void*)&vt, "electronic-circuits-production-overall", 1234);
-                            if (errno != EAGAIN) {
-                                fprintf(stderr, "setStat clobbered errno: %d\n", errno);
-                                return 12;
-                            }
-                            ufn((void*)&vt, "lazy-bastard");
+                        errno = EAGAIN;
+                        sfn((void*)&vt, "electronic-circuits-production-overall", 1234);
+                        if (errno != EAGAIN) {
+                            fprintf(stderr, "setStat clobbered errno: %d\n", errno);
+                            return 12;
                         }
+                        ufn((void*)&vt, "lazy-bastard");
                         writable_data_counter += 10;
                         printf("FINAL_DATA:%d\n", writable_data_counter);
                         return 0;
@@ -466,12 +455,8 @@ class ContractTest {
             val unrelatedBin = File(dir, "unrelated")
             runChecked(listOf("cc", "-O2", "-fPIE", "-pie", "-o", unrelatedBin.path, unrelatedSrc.path))
 
-            val vanillaFile = File(dir, "achievements.dat").apply { writeText("v") }
-            val moddedFile = File(dir, "achievements-modded.dat").apply { writeText("m") }
-
             fun runScenario(
                 bin: File,
-                args: List<String>,
                 preload: String,
                 socketOverride: String? = null,
                 useSocket: Boolean = true,
@@ -518,7 +503,7 @@ class ContractTest {
                 }
                 val removeEnv = if (!useSocket && socketOverride == null) listOf(SteamAchievementBridge.SOCKET_ENV) else emptyList()
                 val output = try {
-                    runChecked(listOf(bin.path) + args, env, removeEnv).also {
+                    runChecked(listOf(bin.path), env, removeEnv).also {
                         if (expectedCount > 0) assertTrue("Timed out waiting for events: $received", latch.await(5, TimeUnit.SECONDS))
                         else Thread.sleep(50)
                     }
@@ -531,56 +516,26 @@ class ContractTest {
                 return output to received.toList()
             }
 
-            // PIE RELRO binary with unlock + setStat + writable .data check + errno preservation.
-            val (vanillaOut, vanillaEvents) = runScenario(mockPie, listOf("vanilla", vanillaFile.path), so.path, expectedCount = 3)
-            assertTrue(vanillaOut, vanillaOut.contains("STUB:getting-on-track") && vanillaOut.contains("STAT:electronic-circuits-production-overall=1234") &&
-                vanillaOut.contains("STUB:lazy-bastard") && vanillaOut.contains("FINAL_DATA:14"))
-            assertEquals(
-                listOf(
-                    SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.VANILLA, "getting-on-track"),
-                    SteamAchievementBridge.Event.Stat(
-                        SteamAchievementBridge.ModMode.VANILLA,
-                        "electronic-circuits-production-overall",
-                        1234,
-                    ),
-                    SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.VANILLA, "lazy-bastard"),
-                ),
-                vanillaEvents,
+            val expectedEvents = listOf(
+                SteamAchievementBridge.Event.Unlock("getting-on-track"),
+                SteamAchievementBridge.Event.Stat("electronic-circuits-production-overall", 1234),
+                SteamAchievementBridge.Event.Unlock("lazy-bastard"),
             )
+
+            // PIE RELRO binary: replaces stub vtable slots directly (does not invoke original stubs) and preserves errno.
+            val (pieOut, pieEvents) = runScenario(mockPie, so.path, expectedCount = 3)
+            assertTrue(pieOut, !pieOut.contains("STUB:") && !pieOut.contains("STAT:") && pieOut.contains("FINAL_DATA:11"))
+            assertEquals(expectedEvents, pieEvents)
 
             // non-PIE ET_EXEC binary with vtable in .rodata.
-            val (noPieOut, noPieEvents) = runScenario(mockNoPie, listOf("vanilla", vanillaFile.path), so.path, expectedCount = 3)
-            assertTrue(noPieOut, noPieOut.contains("FINAL_DATA:14"))
-            assertEquals(vanillaEvents, noPieEvents)
+            val (noPieOut, noPieEvents) = runScenario(mockNoPie, so.path, expectedCount = 3)
+            assertTrue(noPieOut, !noPieOut.contains("STUB:") && !noPieOut.contains("STAT:") && noPieOut.contains("FINAL_DATA:11"))
+            assertEquals(expectedEvents, noPieEvents)
 
             // Writable vtable sharing the exact same OS page as writable .data counter (guards partial-page RELRO skip).
-            val (rwOut, rwEvents) = runScenario(mockRw, listOf("vanilla", vanillaFile.path), so.path, expectedCount = 3)
-            assertTrue(rwOut, rwOut.contains("FINAL_DATA:14"))
-            assertEquals(vanillaEvents, rwEvents)
-
-            // Modded, lstat-modded, and sticky-modded via fstatat followed by stat("achievements.dat").
-            val (moddedOut, moddedEvents) = runScenario(mockPie, listOf("modded", moddedFile.path), so.path, expectedCount = 1)
-            assertTrue(moddedOut, moddedOut.contains("STUB:getting-on-track"))
-            assertEquals(listOf(SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.MODDED, "getting-on-track")), moddedEvents)
-
-            val (_, lstatModdedEvents) = runScenario(mockPie, listOf("lstat-modded", moddedFile.path), so.path, expectedCount = 1)
-            assertEquals(listOf(SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.MODDED, "getting-on-track")), lstatModdedEvents)
-
-            val (_, stickyEvents) = runScenario(
-                mockPie,
-                listOf("sticky-modded", moddedFile.path, vanillaFile.path),
-                so.path,
-                expectedCount = 1,
-            )
-            assertEquals(listOf(SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.MODDED, "getting-on-track")), stickyEvents)
-
-            // stat64 mode detection.
-            val (_, stat64Events) = runScenario(mockPie, listOf("stat64-vanilla", vanillaFile.path), so.path, expectedCount = 1)
-            assertEquals(listOf(SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.VANILLA, "getting-on-track")), stat64Events)
-
-            // Unknown mode when neither achievements file was stat'd.
-            val (_, unknownEvents) = runScenario(mockPie, listOf("unknown"), so.path, expectedCount = 1)
-            assertEquals(listOf(SteamAchievementBridge.Event.Unlock(SteamAchievementBridge.ModMode.UNKNOWN, "getting-on-track")), unknownEvents)
+            val (rwOut, rwEvents) = runScenario(mockRw, so.path, expectedCount = 3)
+            assertTrue(rwOut, !rwOut.contains("STUB:") && !rwOut.contains("STAT:") && rwOut.contains("FINAL_DATA:11"))
+            assertEquals(expectedEvents, rwEvents)
 
             // Co-preload with ACTIVE libpocketfoundry-cold.so in BOTH orders.
             val coldEnv = mapOf(
@@ -588,24 +543,24 @@ class ContractTest {
                 "POCKETFOUNDRY_COLD_SITES" to "unlockAchievement",
             )
             for (preloadOrder in listOf("${coldSo.path}:${so.path}", "${so.path}:${coldSo.path}")) {
-                val (coOut, coEvents) = runScenario(mockPie, listOf("vanilla", vanillaFile.path), preloadOrder, extraEnv = coldEnv, expectedCount = 3)
+                val (coOut, coEvents) = runScenario(mockPie, preloadOrder, extraEnv = coldEnv, expectedCount = 3)
                 assertTrue(coOut, coOut.contains("Cold memory: 1 of the game's functions"))
-                assertTrue(coOut, coOut.contains("FINAL_DATA:14"))
-                assertEquals(vanillaEvents, coEvents)
+                assertTrue(coOut, coOut.contains("FINAL_DATA:11"))
+                assertEquals(expectedEvents, coEvents)
             }
 
             // Missing socket does not block or crash.
             val missingSock = File(dir, "missing-socket").path
-            val (missOut, _) = runScenario(mockPie, listOf("vanilla", vanillaFile.path), so.path, socketOverride = missingSock)
-            assertTrue(missOut, missOut.contains("STUB:getting-on-track") && missOut.contains("FINAL_DATA:14"))
+            val (missOut, _) = runScenario(mockPie, so.path, socketOverride = missingSock)
+            assertTrue(missOut, !missOut.contains("STUB:") && missOut.contains("FINAL_DATA:11"))
 
-            // Unset socket env disables hook without breaking stub.
-            val (unsetOut, unsetEvents) = runScenario(mockPie, listOf("vanilla", vanillaFile.path), so.path, useSocket = false)
-            assertTrue(unsetOut, unsetOut.contains("STUB:getting-on-track"))
+            // Unset socket env disables hook, leaving original stubs intact.
+            val (unsetOut, unsetEvents) = runScenario(mockPie, so.path, useSocket = false)
+            assertTrue(unsetOut, unsetOut.contains("STUB:getting-on-track") && unsetOut.contains("FINAL_DATA:14"))
             assertTrue(unsetEvents.isEmpty())
 
             // Unrelated binary with no SteamContextInterface stays untouched.
-            val (_, unrelatedEvents) = runScenario(unrelatedBin, emptyList(), so.path)
+            val (_, unrelatedEvents) = runScenario(unrelatedBin, so.path)
             assertTrue(unrelatedEvents.isEmpty())
         } finally {
             dir.deleteRecursively()

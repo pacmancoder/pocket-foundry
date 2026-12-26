@@ -1,15 +1,16 @@
-// Hooks Factorio's SteamContextInterface::unlockAchievement (and setStat when present) at runtime via LD_PRELOAD,
+// Implements Factorio's SteamContextInterface::unlockAchievement (and setStat when present) at runtime via LD_PRELOAD,
 // forwarding framed binary events to Pocket Foundry's JavaSteam bridge over a non-blocking Unix domain socket.
 //
-// Standalone Linux Factorio binaries keep their symbol table (.symtab) and instantiate the stub base class
-// SteamContextInterface in .data.rel.ro (GNU_RELRO) with no Steamworks SDK compiled in. All unlock paths call
-// vtable->unlockAchievement(this, prototype->name.c_str()) virtually, including when mods are active. Factorio's
-// sole modded-vs-vanilla distinction for achievements happens in PlayerData::PlayerData(), which calls stat() on
-// either "achievements.dat" or "achievements-modded.dat" at startup; we observe the stat family to tag each event.
+// Standalone Linux Factorio binaries have no Steam runtime or libsteam_api.so; GlobalContext::init() instantiates the
+// base stub class SteamContextInterface in .data.rel.ro (GNU_RELRO) whose unlockAchievement and setStat methods are
+// single-instruction no-ops (`ret`). All unlock sites (Achievement::onGainedLocal, Achievement::onGainedGlobal, and
+// AchievementPrototype::onGained) invoke vtable->unlockAchievement(this, name) directly without checking
+// isSteamApiInitialized(), so replacing those vtable slots is sufficient and avoids flipping isSteamApiInitialized()
+// (which would send Steam Cloud and multiplayer paths into unimplemented stubs). Modded-game filtering is handled on
+// the Java side by inspecting mods/mod-list.json on every event.
 #define _GNU_SOURCE
 #include "pocketfoundry-steam-protocol.h"
 
-#include <dlfcn.h>
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -23,7 +24,6 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -31,264 +31,8 @@
 #define UNLOCK_SYM "_ZN21SteamContextInterface17unlockAchievementEPKc"
 #define SET_STAT_SYM "_ZN21SteamContextInterface7setStatEPKci"
 
-#define VANILLA_ACH_FILE "achievements.dat"
-#define MODDED_ACH_FILE "achievements-modded.dat"
-#define VANILLA_ACH_LEN 16u
-#define MODDED_ACH_LEN 23u
-
 static char sock_path[sizeof(((struct sockaddr_un*)0)->sun_path)];
 static volatile int enabled;
-static volatile int achievements_mode;
-
-struct statx;
-int statx(int dirfd, const char* path, int flags, unsigned int mask, struct statx* buf);
-
-typedef int (*stat_fn_t)(const char*, struct stat*);
-typedef int (*stat64_fn_t)(const char*, struct stat64*);
-typedef int (*xstat_fn_t)(int, const char*, struct stat*);
-typedef int (*xstat64_fn_t)(int, const char*, struct stat64*);
-typedef int (*fstatat_fn_t)(int, const char*, struct stat*, int);
-typedef int (*fstatat64_fn_t)(int, const char*, struct stat64*, int);
-typedef int (*fxstatat_fn_t)(int, int, const char*, struct stat*, int);
-typedef int (*fxstatat64_fn_t)(int, int, const char*, struct stat64*, int);
-typedef int (*statx_fn_t)(int, const char*, int, unsigned int, struct statx*);
-typedef void (*unlock_fn_t)(void*, const char*);
-typedef void (*set_stat_fn_t)(void*, const char*, int);
-
-static void* real_stat;
-static void* real_stat64;
-static void* real_lstat;
-static void* real_lstat64;
-static void* real_xstat;
-static void* real_xstat64;
-static void* real_lxstat;
-static void* real_lxstat64;
-static void* real_fstatat;
-static void* real_fstatat64;
-static void* real_fxstatat;
-static void* real_fxstatat64;
-static void* real_statx;
-
-static void* orig_unlock;
-static void* orig_set_stat;
-
-static int has_suffix_with_len(const char* path, size_t len, const char* file, size_t flen) {
-    return len >= flen && memcmp(path + len - flen, file, flen) == 0 && (len == flen || path[len - flen - 1] == '/');
-}
-
-static void observe_stat_path(const char* path) {
-    if (!path) return;
-    const size_t len = strlen(path);
-    if (len < VANILLA_ACH_LEN || path[len - 1] != 't') return;
-    if (has_suffix_with_len(path, len, MODDED_ACH_FILE, MODDED_ACH_LEN)) {
-        // Modded is sticky within a process: Factorio only switches mod state via execve restart.
-        __atomic_store_n(&achievements_mode, PF_STEAM_MODE_MODDED, __ATOMIC_RELEASE);
-    } else if (has_suffix_with_len(path, len, VANILLA_ACH_FILE, VANILLA_ACH_LEN)) {
-        int expected = PF_STEAM_MODE_UNKNOWN;
-        __atomic_compare_exchange_n(
-            &achievements_mode,
-            &expected,
-            PF_STEAM_MODE_VANILLA,
-            0,
-            __ATOMIC_RELEASE,
-            __ATOMIC_RELAXED
-        );
-    }
-}
-
-static int fallback_fstatat(int dirfd, const char* path, void* buf, int flags) {
-    return (int)syscall(SYS_newfstatat, dirfd, path, buf, flags);
-}
-
-static int xstat_ver_ok(int ver) {
-#ifdef _STAT_VER
-    if (ver != _STAT_VER) {
-        errno = EINVAL;
-        return 0;
-    }
-#else
-    (void)ver;
-#endif
-    return 1;
-}
-
-int stat(const char* path, struct stat* buf) {
-    observe_stat_path(path);
-    void* raw = __atomic_load_n(&real_stat, __ATOMIC_ACQUIRE);
-    if (raw) {
-        stat_fn_t fn = (stat_fn_t)raw;
-        const int rc = fn(path, buf);
-        __asm__ volatile("" ::: "memory");
-        return rc;
-    }
-    return fallback_fstatat(AT_FDCWD, path, buf, 0);
-}
-
-int stat64(const char* path, struct stat64* buf) {
-    observe_stat_path(path);
-    void* raw = __atomic_load_n(&real_stat64, __ATOMIC_ACQUIRE);
-    if (raw) {
-        stat64_fn_t fn = (stat64_fn_t)raw;
-        const int rc = fn(path, buf);
-        __asm__ volatile("" ::: "memory");
-        return rc;
-    }
-    return fallback_fstatat(AT_FDCWD, path, buf, 0);
-}
-
-int lstat(const char* path, struct stat* buf) {
-    observe_stat_path(path);
-    void* raw = __atomic_load_n(&real_lstat, __ATOMIC_ACQUIRE);
-    if (raw) {
-        stat_fn_t fn = (stat_fn_t)raw;
-        const int rc = fn(path, buf);
-        __asm__ volatile("" ::: "memory");
-        return rc;
-    }
-    return fallback_fstatat(AT_FDCWD, path, buf, AT_SYMLINK_NOFOLLOW);
-}
-
-int lstat64(const char* path, struct stat64* buf) {
-    observe_stat_path(path);
-    void* raw = __atomic_load_n(&real_lstat64, __ATOMIC_ACQUIRE);
-    if (raw) {
-        stat64_fn_t fn = (stat64_fn_t)raw;
-        const int rc = fn(path, buf);
-        __asm__ volatile("" ::: "memory");
-        return rc;
-    }
-    return fallback_fstatat(AT_FDCWD, path, buf, AT_SYMLINK_NOFOLLOW);
-}
-
-int __xstat(int ver, const char* path, struct stat* buf);
-int __xstat(int ver, const char* path, struct stat* buf) {
-    observe_stat_path(path);
-    void* raw = __atomic_load_n(&real_xstat, __ATOMIC_ACQUIRE);
-    if (raw) {
-        xstat_fn_t fn = (xstat_fn_t)raw;
-        const int rc = fn(ver, path, buf);
-        __asm__ volatile("" ::: "memory");
-        return rc;
-    }
-    if (!xstat_ver_ok(ver)) return -1;
-    return fallback_fstatat(AT_FDCWD, path, buf, 0);
-}
-
-int __xstat64(int ver, const char* path, struct stat64* buf);
-int __xstat64(int ver, const char* path, struct stat64* buf) {
-    observe_stat_path(path);
-    void* raw = __atomic_load_n(&real_xstat64, __ATOMIC_ACQUIRE);
-    if (raw) {
-        xstat64_fn_t fn = (xstat64_fn_t)raw;
-        const int rc = fn(ver, path, buf);
-        __asm__ volatile("" ::: "memory");
-        return rc;
-    }
-    if (!xstat_ver_ok(ver)) return -1;
-    return fallback_fstatat(AT_FDCWD, path, buf, 0);
-}
-
-int __lxstat(int ver, const char* path, struct stat* buf);
-int __lxstat(int ver, const char* path, struct stat* buf) {
-    observe_stat_path(path);
-    void* raw = __atomic_load_n(&real_lxstat, __ATOMIC_ACQUIRE);
-    if (raw) {
-        xstat_fn_t fn = (xstat_fn_t)raw;
-        const int rc = fn(ver, path, buf);
-        __asm__ volatile("" ::: "memory");
-        return rc;
-    }
-    if (!xstat_ver_ok(ver)) return -1;
-    return fallback_fstatat(AT_FDCWD, path, buf, AT_SYMLINK_NOFOLLOW);
-}
-
-int __lxstat64(int ver, const char* path, struct stat64* buf);
-int __lxstat64(int ver, const char* path, struct stat64* buf) {
-    observe_stat_path(path);
-    void* raw = __atomic_load_n(&real_lxstat64, __ATOMIC_ACQUIRE);
-    if (raw) {
-        xstat64_fn_t fn = (xstat64_fn_t)raw;
-        const int rc = fn(ver, path, buf);
-        __asm__ volatile("" ::: "memory");
-        return rc;
-    }
-    if (!xstat_ver_ok(ver)) return -1;
-    return fallback_fstatat(AT_FDCWD, path, buf, AT_SYMLINK_NOFOLLOW);
-}
-
-int fstatat(int dirfd, const char* path, struct stat* buf, int flags) {
-    observe_stat_path(path);
-    void* raw = __atomic_load_n(&real_fstatat, __ATOMIC_ACQUIRE);
-    if (raw) {
-        fstatat_fn_t fn = (fstatat_fn_t)raw;
-        const int rc = fn(dirfd, path, buf, flags);
-        __asm__ volatile("" ::: "memory");
-        return rc;
-    }
-    return fallback_fstatat(dirfd, path, buf, flags);
-}
-
-int fstatat64(int dirfd, const char* path, struct stat64* buf, int flags) {
-    observe_stat_path(path);
-    void* raw = __atomic_load_n(&real_fstatat64, __ATOMIC_ACQUIRE);
-    if (raw) {
-        fstatat64_fn_t fn = (fstatat64_fn_t)raw;
-        const int rc = fn(dirfd, path, buf, flags);
-        __asm__ volatile("" ::: "memory");
-        return rc;
-    }
-    return fallback_fstatat(dirfd, path, buf, flags);
-}
-
-int __fxstatat(int ver, int dirfd, const char* path, struct stat* buf, int flags);
-int __fxstatat(int ver, int dirfd, const char* path, struct stat* buf, int flags) {
-    observe_stat_path(path);
-    void* raw = __atomic_load_n(&real_fxstatat, __ATOMIC_ACQUIRE);
-    if (raw) {
-        fxstatat_fn_t fn = (fxstatat_fn_t)raw;
-        const int rc = fn(ver, dirfd, path, buf, flags);
-        __asm__ volatile("" ::: "memory");
-        return rc;
-    }
-    if (!xstat_ver_ok(ver)) return -1;
-    return fallback_fstatat(dirfd, path, buf, flags);
-}
-
-int __fxstatat64(int ver, int dirfd, const char* path, struct stat64* buf, int flags);
-int __fxstatat64(int ver, int dirfd, const char* path, struct stat64* buf, int flags) {
-    observe_stat_path(path);
-    void* raw = __atomic_load_n(&real_fxstatat64, __ATOMIC_ACQUIRE);
-    if (raw) {
-        fxstatat64_fn_t fn = (fxstatat64_fn_t)raw;
-        const int rc = fn(ver, dirfd, path, buf, flags);
-        __asm__ volatile("" ::: "memory");
-        return rc;
-    }
-    if (!xstat_ver_ok(ver)) return -1;
-    return fallback_fstatat(dirfd, path, buf, flags);
-}
-
-int statx(int dirfd, const char* path, int flags, unsigned int mask, struct statx* buf) {
-    observe_stat_path(path);
-    void* raw = __atomic_load_n(&real_statx, __ATOMIC_ACQUIRE);
-    if (raw) {
-        statx_fn_t fn = (statx_fn_t)raw;
-        const int rc = fn(dirfd, path, flags, mask, buf);
-        __asm__ volatile("" ::: "memory");
-        return rc;
-    }
-#ifdef SYS_statx
-    return (int)syscall(SYS_statx, dirfd, path, flags, mask, buf);
-#else
-    (void)dirfd;
-    (void)path;
-    (void)flags;
-    (void)mask;
-    (void)buf;
-    errno = ENOSYS;
-    return -1;
-#endif
-}
 
 static int valid_id(const char* name, size_t* out_len) {
     if (!name || !name[0]) return 0;
@@ -340,46 +84,28 @@ static void send_event(const uint8_t* frame, size_t len) {
     close(fd);
 }
 
-static uint8_t current_mode(void) {
-    const int mode = __atomic_load_n(&achievements_mode, __ATOMIC_ACQUIRE);
-    if (mode == PF_STEAM_MODE_VANILLA || mode == PF_STEAM_MODE_MODDED) return (uint8_t)mode;
-    return (uint8_t)PF_STEAM_MODE_UNKNOWN;
-}
-
 static void hook_unlock_achievement(void* self, const char* name) {
+    (void)self;
     const int saved_errno = errno;
     size_t id_len = 0;
     if (__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) && valid_id(name, &id_len)) {
         uint8_t frame[PF_STEAM_MAX_FRAME_SIZE];
-        const size_t frame_len = pf_steam_encode_unlock(frame, sizeof frame, current_mode(), name, id_len);
+        const size_t frame_len = pf_steam_encode_unlock(frame, sizeof frame, name, id_len);
         if (frame_len > 0) send_event(frame, frame_len);
     }
     errno = saved_errno;
-    void* raw = __atomic_load_n(&orig_unlock, __ATOMIC_ACQUIRE);
-    if (raw) {
-        unlock_fn_t fn = (unlock_fn_t)raw;
-        fn(self, name);
-        // Prevent tail-call optimization into a BTI-unsafe indirect br on aarch64.
-        __asm__ volatile("" ::: "memory");
-    }
 }
 
 static void hook_set_stat(void* self, const char* name, int value) {
+    (void)self;
     const int saved_errno = errno;
     size_t id_len = 0;
     if (__atomic_load_n(&enabled, __ATOMIC_ACQUIRE) && valid_id(name, &id_len)) {
         uint8_t frame[PF_STEAM_MAX_FRAME_SIZE];
-        const size_t frame_len = pf_steam_encode_stat(frame, sizeof frame, current_mode(), name, id_len, (int32_t)value);
+        const size_t frame_len = pf_steam_encode_stat(frame, sizeof frame, name, id_len, (int32_t)value);
         if (frame_len > 0) send_event(frame, frame_len);
     }
     errno = saved_errno;
-    void* raw = __atomic_load_n(&orig_set_stat, __ATOMIC_ACQUIRE);
-    if (raw) {
-        set_stat_fn_t fn = (set_stat_fn_t)raw;
-        fn(self, name, value);
-        // Prevent tail-call optimization into a BTI-unsafe indirect br on aarch64.
-        __asm__ volatile("" ::: "memory");
-    }
 }
 
 struct main_obj {
@@ -582,6 +308,30 @@ static int find_vma_perms(uintptr_t addr, size_t size, int* readable, int* writa
     return 1;
 }
 
+struct vma_range_query {
+    uintptr_t cursor;
+    uintptr_t end;
+    int bad;
+};
+
+static int match_vma_readable_nonexec(const struct map_entry* entry, void* ctx) {
+    struct vma_range_query* q = (struct vma_range_query*)ctx;
+    if (entry->hi <= q->cursor) return 0;
+    if (entry->lo > q->cursor || !entry->readable || entry->executable) {
+        q->bad = 1;
+        return 1;
+    }
+    q->cursor = entry->hi;
+    return q->cursor >= q->end;
+}
+
+static int vma_range_readable_nonexec(uintptr_t addr, size_t size) {
+    uintptr_t end = 0;
+    if (size == 0 || __builtin_add_overflow(addr, size, &end)) return 0;
+    struct vma_range_query q = {addr, end, 0};
+    return scan_proc_maps(match_vma_readable_nonexec, &q) && !q.bad && q.cursor >= q.end;
+}
+
 static int range_ok(size_t total, size_t offset, size_t size) {
     size_t end = 0;
     return !__builtin_add_overflow(offset, size, &end) && end <= total;
@@ -681,19 +431,20 @@ static int patch_vtable_slot(
     size_t nslots,
     uintptr_t target,
     uintptr_t replacement,
-    void** orig_out,
     uintptr_t page,
     size_t* out_slot
 ) {
-    // Skip Itanium ABI offset-to-top (slot 0) and typeinfo pointer (slot 1).
+    // Skip Itanium ABI offset-to-top (slot 0) and typeinfo pointer (slot 1). Require a unique slot match so
+    // ICF-folded identical `ret` stubs cannot patch an ambiguous virtual method.
     size_t hit = nslots;
+    size_t matches = 0;
     for (size_t i = 2; i < nslots; i++) {
         if (slots[i] == target) {
             hit = i;
-            break;
+            matches++;
         }
     }
-    if (hit == nslots) return 0;
+    if (matches != 1) return 0;
 
     const uintptr_t slot_addr = (uintptr_t)&slots[hit];
     int r = 0, w = 0, x = 0;
@@ -710,7 +461,6 @@ static int patch_vtable_slot(
         fprintf(stderr, "Steam achievements: mprotect RW failed: %s\n", strerror(errno));
         return 0;
     }
-    __atomic_store_n(orig_out, (void*)slots[hit], __ATOMIC_RELEASE);
     __atomic_store_n(&slots[hit], replacement, __ATOMIC_RELEASE);
     if (!w && mprotect((void*)page_lo, (size_t)(page_hi - page_lo), PROT_READ) != 0) {
         fprintf(stderr, "Steam achievements: mprotect RO failed: %s\n", strerror(errno));
@@ -752,8 +502,7 @@ static int install_hook(void) {
     }
     (void)vtable_end;
 
-    int vt_r = 0, vt_w = 0, vt_x = 0;
-    if (!find_vma_perms(vtable_addr, syms.vtable_size, &vt_r, &vt_w, &vt_x) || !vt_r || vt_x) {
+    if (!vma_range_readable_nonexec(vtable_addr, syms.vtable_size)) {
         fprintf(stderr, "Steam achievements: vtable VMA not readable non-exec\n");
         return 0;
     }
@@ -766,7 +515,6 @@ static int install_hook(void) {
             nslots,
             unlock_target,
             (uintptr_t)&hook_unlock_achievement,
-            &orig_unlock,
             page,
             &unlock_slot)) {
         fprintf(stderr, "Steam achievements: unlockAchievement slot not found in vtable\n");
@@ -774,7 +522,7 @@ static int install_hook(void) {
     }
     fprintf(stderr, "Steam achievements: hooked SteamContextInterface::unlockAchievement (slot %zu)\n", unlock_slot);
 
-    if (syms.has_set_stat) {
+    if (syms.has_set_stat && syms.set_stat_va != syms.unlock_va) {
         uintptr_t set_stat_target = 0;
         size_t stat_slot = 0;
         if (!__builtin_add_overflow(obj.base, syms.set_stat_va, &set_stat_target) &&
@@ -783,7 +531,6 @@ static int install_hook(void) {
                 nslots,
                 set_stat_target,
                 (uintptr_t)&hook_set_stat,
-                &orig_set_stat,
                 page,
                 &stat_slot)) {
             fprintf(stderr, "Steam achievements: hooked SteamContextInterface::setStat (slot %zu)\n", stat_slot);
@@ -792,28 +539,7 @@ static int install_hook(void) {
     return 1;
 }
 
-static void resolve_symbol(const char* name, void* self_fn, void** out) {
-    void* next = dlsym(RTLD_NEXT, name);
-    if (next && next != self_fn) {
-        __atomic_store_n(out, next, __ATOMIC_RELEASE);
-    }
-}
-
 __attribute__((constructor)) static void start(void) {
-    resolve_symbol("stat", (void*)stat, &real_stat);
-    resolve_symbol("stat64", (void*)stat64, &real_stat64);
-    resolve_symbol("lstat", (void*)lstat, &real_lstat);
-    resolve_symbol("lstat64", (void*)lstat64, &real_lstat64);
-    resolve_symbol("__xstat", (void*)__xstat, &real_xstat);
-    resolve_symbol("__xstat64", (void*)__xstat64, &real_xstat64);
-    resolve_symbol("__lxstat", (void*)__lxstat, &real_lxstat);
-    resolve_symbol("__lxstat64", (void*)__lxstat64, &real_lxstat64);
-    resolve_symbol("fstatat", (void*)fstatat, &real_fstatat);
-    resolve_symbol("fstatat64", (void*)fstatat64, &real_fstatat64);
-    resolve_symbol("__fxstatat", (void*)__fxstatat, &real_fxstatat);
-    resolve_symbol("__fxstatat64", (void*)__fxstatat64, &real_fxstatat64);
-    resolve_symbol("statx", (void*)statx, &real_statx);
-
     const char* path = getenv(PF_STEAM_SOCKET_ENV);
     if (!path || !*path) return;
     const size_t len = strlen(path);

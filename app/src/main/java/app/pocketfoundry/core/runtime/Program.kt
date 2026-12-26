@@ -50,7 +50,7 @@ class Program private constructor(private val process: Process, val pid: Int) {
 
         fun signalName(number: Int) = SIGNALS[number] ?: "signal $number"
 
-        fun start(paths: Paths, command: List<String>, log: File, environment: Map<String, String> = emptyMap(),
+        fun start(paths: Paths, command: List<String>, log: File, environment: ProcessEnvironment = ProcessEnvironment.EMPTY,
                   libraryPath: List<File> = listOf(paths.lib), appendLog: Boolean = false): Program {
             val libraries = libraryPath.joinToString(":") { it.path }
             val pb = ProcessBuilder(listOf(paths.loader.path, "--library-path", libraries) + command)
@@ -71,7 +71,7 @@ class Program private constructor(private val process: Process, val pid: Int) {
                 // libhybris was built to find its linker under /data/data/<package>, which is the main user's folder,
                 // so in a Secure Folder (/data/user/150) every game quit as it started.
                 put(HYBRIS_LINKER_DIR, paths.hybrisLinker.path)
-                putAll(environment)
+                putAll(environment.toMap())
             }
             val output = if (appendLog) ProcessBuilder.Redirect.appendTo(log) else ProcessBuilder.Redirect.to(log)
             val process = pb.redirectErrorStream(true).redirectOutput(output).start()

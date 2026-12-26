@@ -31,22 +31,15 @@ object SteamAchievementBridge {
     internal const val MAX_BODY_LEN = 256
     internal const val EVENT_UNLOCK = 1
     internal const val EVENT_STAT = 2
-    internal const val MODE_UNKNOWN = 0
-    internal const val MODE_VANILLA = 1
-    internal const val MODE_MODDED = 2
     internal const val DEBOUNCE_MS = 1_500L
 
     // Matches Factorio 2.1's ModManager::isVanillaMod (verified on 2.1.28 arm64).
     internal val VANILLA_MODS = setOf("base", "core", "elevated-rails", "quality", "recycler", "space-age")
     private val ID_PATTERN = Regex("[A-Za-z0-9_.-]{1,128}")
 
-    enum class ModMode { VANILLA, MODDED, UNKNOWN }
-
     sealed interface Event {
-        val mode: ModMode
-
-        data class Unlock(override val mode: ModMode, val id: String) : Event
-        data class Stat(override val mode: ModMode, val name: String, val value: Int) : Event
+        data class Unlock(val id: String) : Event
+        data class Stat(val name: String, val value: Int) : Event
     }
 
     private class ActiveFlush(val cancel: Cancel, val finished: CountDownLatch = CountDownLatch(1))
@@ -60,10 +53,10 @@ object SteamAchievementBridge {
     private var activeFlush: ActiveFlush? = null
     private var deferredWhileSyncing = false
 
-    fun processEnvironment(context: Context, paths: Paths): ProcessEnvironment =
-        processEnvironment(paths, Settings(context).steamAchievements)
+    fun environment(context: Context, paths: Paths): ProcessEnvironment =
+        environment(paths, Settings(context).steamAchievements)
 
-    internal fun processEnvironment(paths: Paths, enabled: Boolean): ProcessEnvironment =
+    internal fun environment(paths: Paths, enabled: Boolean): ProcessEnvironment =
         if (enabled && paths.steamAchievements.exists()) {
             ProcessEnvironment(
                 variables = mapOf(SOCKET_ENV to paths.steamSocket.path),
@@ -72,12 +65,6 @@ object SteamAchievementBridge {
         } else {
             ProcessEnvironment.EMPTY
         }
-
-    fun environment(context: Context, paths: Paths): Map<String, String> =
-        processEnvironment(context, paths).toMap()
-
-    internal fun environment(paths: Paths, enabled: Boolean): Map<String, String> =
-        processEnvironment(paths, enabled).toMap()
 
     fun start(context: Context) {
         val app = context.applicationContext
@@ -101,7 +88,7 @@ object SteamAchievementBridge {
         if (second < 0) throw EOFException("Truncated achievement frame header")
         header[1] = second.toByte()
         val bodyLen = (header[0].toInt() and 0xFF) or ((header[1].toInt() and 0xFF) shl 8)
-        if (bodyLen < 3 || bodyLen > MAX_BODY_LEN) {
+        if (bodyLen < 2 || bodyLen > MAX_BODY_LEN) {
             throw IOException("Invalid achievement frame length: $bodyLen")
         }
         val body = ByteArray(bodyLen)
@@ -115,45 +102,45 @@ object SteamAchievementBridge {
     }
 
     internal fun parseFrame(body: ByteArray): Event? {
-        if (body.size < 3) return null
-        val kind = body[0].toInt() and 0xFF
-        val mode = when (body[1].toInt() and 0xFF) {
-            MODE_UNKNOWN -> ModMode.UNKNOWN
-            MODE_VANILLA -> ModMode.VANILLA
-            MODE_MODDED -> ModMode.MODDED
-            else -> return null
-        }
-        return when (kind) {
+        if (body.size < 2) return null
+        return when (body[0].toInt() and 0xFF) {
             EVENT_UNLOCK -> {
-                val id = String(body, 2, body.size - 2, Charsets.UTF_8)
+                val id = String(body, 1, body.size - 1, Charsets.UTF_8)
                 if (!id.matches(ID_PATTERN)) return null
-                Event.Unlock(mode, id)
+                Event.Unlock(id)
             }
             EVENT_STAT -> {
-                if (body.size < 7) return null
-                val value = (body[2].toInt() and 0xFF) or
-                    ((body[3].toInt() and 0xFF) shl 8) or
-                    ((body[4].toInt() and 0xFF) shl 16) or
-                    ((body[5].toInt() and 0xFF) shl 24)
-                val name = String(body, 6, body.size - 6, Charsets.UTF_8)
+                if (body.size < 6) return null
+                val value = (body[1].toInt() and 0xFF) or
+                    ((body[2].toInt() and 0xFF) shl 8) or
+                    ((body[3].toInt() and 0xFF) shl 16) or
+                    ((body[4].toInt() and 0xFF) shl 24)
+                val name = String(body, 5, body.size - 5, Charsets.UTF_8)
                 if (!name.matches(ID_PATTERN)) return null
-                Event.Stat(mode, name, value)
+                Event.Stat(name, value)
             }
             else -> null
         }
     }
 
-    /** Conservative fallback when the hook didn't observe Factorio's `stat("achievements*.dat")` call. */
+    /**
+     * Checks whether any non-vanilla mod is enabled. Intentionally re-reads `mods/mod-list.json` on every event
+     * without caching because Factorio rewrites `mod-list.json` and restarts itself mid-session when the player
+     * loads a modded save and syncs mods. Fails closed (`true`) if `mod-list.json` is unreadable or malformed.
+     */
     internal fun hasNonVanillaMods(modsDir: File): Boolean {
         val modList = File(modsDir, "mod-list.json")
         if (!modList.isFile) {
-            return modsDir.listFiles().orEmpty().any { entry ->
+            if (!modsDir.exists()) return false
+            val entries = modsDir.listFiles() ?: return true
+            return entries.any { entry ->
                 (entry.isFile && entry.extension.equals("zip", ignoreCase = true)) ||
                     (entry.isDirectory && File(entry, "info.json").isFile)
             }
         }
         return runCatching {
-            val mods = JSONObject(modList.readText(Charsets.UTF_8)).getJSONArray("mods")
+            val text = modList.readText(Charsets.UTF_8).removePrefix("\uFEFF")
+            val mods = JSONObject(text).getJSONArray("mods")
             for (i in 0 until mods.length()) {
                 val entry = mods.getJSONObject(i)
                 if (entry.optBoolean("enabled", true) && entry.optString("name") !in VANILLA_MODS) {
@@ -187,7 +174,7 @@ object SteamAchievementBridge {
     ): Boolean {
         val event = parseFrame(body) ?: return false
         if (!enabled) return false
-        if (event.mode == ModMode.MODDED || (event.mode == ModMode.UNKNOWN && hasNonVanillaMods(paths.mods))) {
+        if (hasNonVanillaMods(paths.mods)) {
             if (event is Event.Unlock) {
                 log("Steam achievements: skipped modded achievement ${event.id}")
             }

@@ -11,7 +11,7 @@ class ColdMemoryTest {
 
     @Test fun `the game's cold memory goes out of backups, through the preloaded library`() {
         val environment = ColdMemory.environment(paths, freeBytes = 4L shl 30)
-        assertEquals("/data/user/0/dev.pocketfoundry/files/usr/lib/libpocketfoundry-cold.so", environment["LD_PRELOAD"])
+        assertEquals(listOf("/data/user/0/dev.pocketfoundry/files/usr/lib/libpocketfoundry-cold.so"), environment.preloads)
         assertEquals("/data/user/0/dev.pocketfoundry/no_backup/cold", environment[ColdMemory.COLD])
     }
 

@@ -250,6 +250,11 @@ object AchievementSync {
         return result
     }
 
+    /**
+     * Parses stat definitions (`type`, `min`, `max`, `maxchange`, `incrementonly`, `permission`) from the raw
+     * `schemaKeyValues` blob. JavaSteam's `UserStatsCallback` only decodes the binary KV tree and keeps a local
+     * `name -> statId` map inside `getExpandedAchievements`, without exposing stat schema metadata.
+     */
     internal fun statDefinitions(schemaKeyValues: KeyValue): Map<String, StatDef> {
         val statsNode = schemaKeyValues["stats"]
         if (statsNode == KeyValue.INVALID) return emptyMap()

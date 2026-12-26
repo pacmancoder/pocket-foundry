@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import androidx.core.content.edit
 import app.pocketfoundry.core.runtime.DebugEnv
+import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.runtime.Runtime
 import app.pocketfoundry.core.system.Paths
 import app.pocketfoundry.core.system.Settings
@@ -174,7 +175,7 @@ object Drivers {
      * and a G610 faulted right after.
      */
     fun compression(paths: Paths, id: String, gpuCompression: Boolean?,
-                    environment: Map<String, String> = emptyMap()) = when {
+                    environment: ProcessEnvironment = ProcessEnvironment.EMPTY) = when {
         // The GPU compressor crashed a Redmi 12's Mali-G52 (no BC) through MobileGlues. Without BC the layer makes ASTC
         // from the game's own sprites: BC made into ASTC (MobileGlues from its 2.3.0) is BC's loss and ASTC's together.
         // MobileGlues unpacks BC where there's no ASTC either. MG_BC_DECODE in Options acts as a GPU without BC: with
@@ -189,7 +190,7 @@ object Drivers {
         else -> Compression.GPU
     }
 
-    fun textureWay(paths: Paths, id: String, environment: Map<String, String>, name: String) =
+    fun textureWay(paths: Paths, id: String, environment: ProcessEnvironment, name: String) =
         Route.of(paths, id).textureWays(paths, environment).firstOrNull { it.saved == name }?.environment.orEmpty()
 
     fun refreshCatalog(context: Context) = switching(context) {
@@ -225,41 +226,56 @@ object Drivers {
         DriverRecords(context).moveOldOptions(chosen(context))
     }
 
-    fun environment(context: Context, id: String): Map<String, String> {
+    fun environment(context: Context, id: String): ProcessEnvironment {
         val paths = Paths(context)
         val installed = DriverImport.downloaded(paths, id)
-        val fixes = installed?.let { Catalog.fixes(Catalog.get(context), id, Gpu.name, Catalog.android) }.orEmpty()
+        val fixes = installed?.let { Catalog.fixes(Catalog.get(context), id, Gpu.name, Catalog.android) }
+            ?: ProcessEnvironment.EMPTY
         return environment(paths, id, installed, fixes)
     }
 
-    internal fun environment(paths: Paths, id: String, installed: Catalog.Entry?, fixes: Map<String, String>,
+    internal fun environment(paths: Paths, id: String, installed: Catalog.Entry?, fixes: ProcessEnvironment,
                              vndk: () -> String = { Runtime.vndk }):
-            Map<String, String> {
+            ProcessEnvironment {
         // Mesa looks for its drirc settings under the path a driver was built for, which may be another app id's
         // (pocket-foundry-drivers built for app.pocketfoundry, before 0.9).
-        val base = mapOf("__EGL_VENDOR_LIBRARY_DIRS" to paths.eglVendors.path, "MESA_LOADER_DRIVER_OVERRIDE" to "zink",
-                         "DRIRC_CONFIGDIR" to paths.drirc.path)
-        return base + Route.of(id, installed).environment(paths, id, vndk) + installed?.env.orEmpty() + fixes
+        val base = ProcessEnvironment(
+            variables = mapOf("__EGL_VENDOR_LIBRARY_DIRS" to paths.eglVendors.path,
+                              "MESA_LOADER_DRIVER_OVERRIDE" to "zink", "DRIRC_CONFIGDIR" to paths.drirc.path)
+        )
+        return base + Route.of(id, installed).environment(paths, id, vndk) + (installed?.env ?: ProcessEnvironment.EMPTY) + fixes
     }
 
     private const val X11_PREFIX = "TERMUX_X11_"
 
-    fun overrides(context: Context, id: String): Map<String, String> =
+    fun overrides(context: Context, id: String): ProcessEnvironment =
         overrides(DriverRecords(context), id, DriverImport.downloaded(Paths(context), id)?.settings.orEmpty(),
-                  DebugEnv.read(context, "game"))
+                  DebugEnv.environment(context, "game"))
 
     internal fun overrides(records: DriverRecords, id: String, settings: List<Catalog.Setting>,
-                           debug: Map<String, String>): Map<String, String> {
+                           debug: ProcessEnvironment): ProcessEnvironment {
         val enabled = records.settings(id)
         val ticked = settings.filter { it.id in enabled }
-            .fold(emptyMap<String, String>()) { env, setting -> env + setting.env }
+            .fold(ProcessEnvironment.EMPTY) { env, setting -> env + setting.env }
         return ticked + parseOptions(records.options(id)) + debug
     }
 
-    fun xServerEnvironment(context: Context, id: String) = overrides(context, id).filterKeys { it.startsWith(X11_PREFIX) }
+    fun xServerEnvironment(context: Context, id: String) =
+        ProcessEnvironment(variables = overrides(context, id).variables.filterKeys { it.startsWith(X11_PREFIX) })
 
-    internal fun parseOptions(text: String): Map<String, String> = text.split(Regex("\\s+"))
-        .mapNotNull { OPTION.matchEntire(it)?.destructured }.associate { (name, value) -> name to value }
+    internal fun parseOptions(text: String): ProcessEnvironment {
+        val vars = LinkedHashMap<String, String>()
+        val preloads = LinkedHashSet<String>()
+        for (token in text.split(Regex("\\s+"))) {
+            val (name, value) = OPTION.matchEntire(token)?.destructured ?: continue
+            if (name == ProcessEnvironment.LD_PRELOAD) {
+                preloads.addAll(ProcessEnvironment.splitPreloadValue(value))
+            } else {
+                vars[name] = value
+            }
+        }
+        return ProcessEnvironment(vars, preloads.toList())
+    }
 
     private val OPTION = Regex("""([A-Za-z_][A-Za-z0-9_]*)=(\S*)""")
 }

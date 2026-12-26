@@ -25,4 +25,23 @@ class DebugEnvTest {
     @Test fun `the value keeps later equals signs`() {
         assertEquals(mapOf("A" to "b=c"), DebugEnv.parse(listOf("game.A=b=c"), "game"))
     }
+
+    @Test fun `environment separates LD_PRELOAD entries from scalar variables`() {
+        val file = temp.newFile().apply {
+            writeText(
+                "game.LD_PRELOAD=/a.so:/b.so\t/c.so\n" +
+                    "game.LD_PRELOAD=/b.so:/d.so\n" +
+                    "game.MESA_DEBUG=a=b\n" +
+                    "x11.FOO=2\n",
+            )
+        }
+        assertEquals(ProcessEnvironment.EMPTY, DebugEnv.environment(file, debuggable = false, "game"))
+        assertEquals(ProcessEnvironment.EMPTY, DebugEnv.environment(File(temp.root, "missing"), debuggable = true, "game"))
+        assertEquals(
+            ProcessEnvironment(variables = mapOf("MESA_DEBUG" to "a=b"), preloads = listOf("/a.so", "/b.so", "/c.so", "/d.so")),
+            DebugEnv.environment(file, debuggable = true, "game"),
+        )
+        val emptyPreload = temp.newFile().apply { writeText("game.LD_PRELOAD= : \t \n") }
+        assertEquals(ProcessEnvironment.EMPTY, DebugEnv.environment(emptyPreload, debuggable = true, "game"))
+    }
 }

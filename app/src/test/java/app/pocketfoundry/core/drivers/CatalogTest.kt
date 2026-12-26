@@ -1,5 +1,6 @@
 package app.pocketfoundry.core.drivers
 
+import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.system.Paths
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -70,24 +71,34 @@ class CatalogTest {
     }
 
     @Test fun `a fix applies to its drivers on its GPUs and Androids only`() {
-        val hint = mapOf("FD_DEV_FEATURES" to "enable_tp_ubwc_flag_hint=1")
+        val hint = ProcessEnvironment(variables = mapOf("FD_DEV_FEATURES" to "enable_tp_ubwc_flag_hint=1"))
         assertEquals(hint, Catalog.fixes(catalog, "turnip", "Adreno (TM) 740", 16))
         assertEquals(hint, Catalog.fixes(catalog, "turnip", "Adreno (TM) 740", 17))
-        assertEquals(emptyMap<String, String>(), Catalog.fixes(catalog, "turnip", "Adreno (TM) 740", 15))
-        assertEquals(emptyMap<String, String>(), Catalog.fixes(catalog, "turnip", "Adreno (TM) 750", 16))
-        assertEquals(emptyMap<String, String>(), Catalog.fixes(catalog, "panvk", "Adreno (TM) 740", 16))
+        assertEquals(ProcessEnvironment.EMPTY, Catalog.fixes(catalog, "turnip", "Adreno (TM) 740", 15))
+        assertEquals(ProcessEnvironment.EMPTY, Catalog.fixes(catalog, "turnip", "Adreno (TM) 750", 16))
+        assertEquals(ProcessEnvironment.EMPTY, Catalog.fixes(catalog, "panvk", "Adreno (TM) 740", 16))
     }
 
     @Test fun `fixes that both apply add up, the later one in the catalog winning a name both set`() {
         val two = Catalog.parse("""{"drivers": [], "fixes": [
             {"id": "all-7xx", "drivers": ["turnip"], "gpus": ["Adreno (TM) 7??"],
-             "env": {"FD_DEV_FEATURES": "a=1", "TU_DEBUG": "noubwc"}},
+             "env": {"FD_DEV_FEATURES": "a=1", "TU_DEBUG": "noubwc", "LD_PRELOAD": "/lib/a.so:/lib/shared.so"}},
             {"id": "740", "drivers": ["turnip"], "gpus": ["Adreno (TM) 740"],
-             "env": {"FD_DEV_FEATURES": "b=1", "MESA_SHADER_CACHE_DISABLE": "true"}}]}""")
-        assertEquals(mapOf("FD_DEV_FEATURES" to "b=1", "TU_DEBUG" to "noubwc", "MESA_SHADER_CACHE_DISABLE" to "true"),
-                     Catalog.fixes(two, "turnip", "Adreno (TM) 740", 16))
-        assertEquals(mapOf("FD_DEV_FEATURES" to "a=1", "TU_DEBUG" to "noubwc"),
-                     Catalog.fixes(two, "turnip", "Adreno (TM) 750", 16))
+             "env": {"FD_DEV_FEATURES": "b=1", "MESA_SHADER_CACHE_DISABLE": "true", "LD_PRELOAD": "/lib/shared.so /lib/b.so"}}]}""")
+        assertEquals(
+            ProcessEnvironment(
+                variables = mapOf("FD_DEV_FEATURES" to "b=1", "TU_DEBUG" to "noubwc", "MESA_SHADER_CACHE_DISABLE" to "true"),
+                preloads = listOf("/lib/a.so", "/lib/shared.so", "/lib/b.so"),
+            ),
+            Catalog.fixes(two, "turnip", "Adreno (TM) 740", 16),
+        )
+        assertEquals(
+            ProcessEnvironment(
+                variables = mapOf("FD_DEV_FEATURES" to "a=1", "TU_DEBUG" to "noubwc"),
+                preloads = listOf("/lib/a.so", "/lib/shared.so"),
+            ),
+            Catalog.fixes(two, "turnip", "Adreno (TM) 750", 16),
+        )
     }
 
     @Test fun `the driver screen names the fixes that apply`() {
@@ -142,11 +153,14 @@ class CatalogTest {
     @Test fun `an entry keeps what the list and the download need`() {
         val entry = Catalog.Entry(JSONObject("""
             {"id": "x", "name": "X", "kind": "opengl", "version": "1.2.8", "mesa": "26.3.0-devel",
-             "settings": [{"id": "a", "label": "A", "env": {"K": "v"}}], "compression": "cpu",
+             "settings": [{"id": "a", "label": "A", "env": {"K": "v", "LD_PRELOAD": "/lib/opt.so"}}], "compression": "cpu",
              "tested": [{"phone": "Galaxy S10", "gpu": "Mali-G76", "android": 12, "result": "plays", "fps": "29-37"}],
              "file": {"url": "https://example.com/x", "sha256": "ff", "size": 9}}"""))
         assertEquals(Catalog.Kind.OPENGL, entry.kind)
-        assertEquals(mapOf("K" to "v"), entry.settings.single().env)
+        assertEquals(
+            ProcessEnvironment(variables = mapOf("K" to "v"), preloads = listOf("/lib/opt.so")),
+            entry.settings.single().env,
+        )
         assertEquals(12, entry.tested.single().android)
         assertEquals(100, entry.priority)
         assertFalse(entry.testing)
@@ -180,7 +194,7 @@ class CatalogTest {
         assertEquals("1.9.0", beta.version)
         assertEquals("bb", beta.sha256)
         assertEquals("https://example.com/final.tar.xz", beta.url)
-        assertEquals(mapOf("MESA_VK_WSI_DEBUG" to "sw"), beta.env)
+        assertEquals(ProcessEnvironment(variables = mapOf("MESA_VK_WSI_DEBUG" to "sw")), beta.env)
         assertEquals(null, beta.beta)
     }
 

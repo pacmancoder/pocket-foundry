@@ -178,7 +178,7 @@ object Session {
         }
     }
 
-    private fun checkNow(context: Context, paths: Paths, driver: String, environment: Map<String, String>,
+    private fun checkNow(context: Context, paths: Paths, driver: String, environment: ProcessEnvironment,
                          onStep: (String, Float) -> Unit): CheckRecord {
         if (!Runtime.isInstalled(context)) onStep("Getting ready", 0f)
         Runtime.prepare(context)
@@ -267,22 +267,20 @@ object Session {
         val route = Route.of(paths, driver)
         val uiScale = "%.4f".format(Locale.ROOT, X11Prefs(context).uiScale)
         val environment = GameEnvironment.mergeEnvironment(
-            ProcessEnvironment.fromMap(Sdl.environment(paths)),
-            ProcessEnvironment.fromMap(
-                GameEnvironment.layer(
-                    applied.environment,
-                    paths,
-                    route,
-                    low = settings.spriteQuality == SpriteQuality.LOW,
-                    astc = compression == Drivers.Compression.ASTC,
-                )
+            Sdl.environment(paths),
+            GameEnvironment.layer(
+                applied.environment,
+                paths,
+                route,
+                low = settings.spriteQuality == SpriteQuality.LOW,
+                astc = compression == Drivers.Compression.ASTC,
             ),
-            if (testing) ProcessEnvironment.EMPTY else ColdMemory.processEnvironment(context, paths),
-            if (testing) ProcessEnvironment.EMPTY else SteamAchievementBridge.processEnvironment(context, paths),
+            if (testing) ProcessEnvironment.EMPTY else ColdMemory.environment(context, paths),
+            if (testing) ProcessEnvironment.EMPTY else SteamAchievementBridge.environment(context, paths),
             ProcessEnvironment(variables = mapOf("SDL_VIDEO_X11_SCALING_FACTOR" to uiScale)),
         )
         paths.gpuMemory.delete()
-        val started = Program.start(paths, command, paths.gameLog, environment.toMap(),
+        val started = Program.start(paths, command, paths.gameLog, environment,
                                     route.libraryPath(paths, driver))
         val game = Game(started, driver, testing, MemoryWatch(paths, started))
         // Known before anything else can fail, so that the failed start stops it.
@@ -327,8 +325,9 @@ object Session {
         }
     }
 
-    private fun xServerEnvironment(context: Context) = Drivers.xServerEnvironment(context, Drivers.chosen(context)) +
-        GameEnvironment.detailedLogs(context) + DebugEnv.read(context, "x11")
+    private fun xServerEnvironment(context: Context): ProcessEnvironment =
+        Drivers.xServerEnvironment(context, Drivers.chosen(context)) +
+            GameEnvironment.detailedLogs(context) + DebugEnv.environment(context, "x11")
 
     private fun onGameExit(context: Context, game: Game, exit: Program.Exit) {
         synchronized(setup) {

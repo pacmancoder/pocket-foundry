@@ -22,14 +22,17 @@ internal object GameEnvironment {
      * glibc keeps the blocks the game frees for later. Giving back those of 1 MB and more, loading the sprites peaked
      * 18% lower on a vivo X200 Ultra (1.69 GB -> 1.39), and the game held 23% less once loaded.
      */
-    private val MEMORY = mapOf("GLIBC_TUNABLES" to
-                                   "glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=1048576")
+    private val MEMORY = ProcessEnvironment(
+        variables = mapOf("GLIBC_TUNABLES" to
+                              "glibc.malloc.mmap_threshold=1048576:glibc.malloc.trim_threshold=1048576")
+    )
 
-    fun of(context: Context, driver: String): Map<String, String> =
+    fun of(context: Context, driver: String): ProcessEnvironment =
         Drivers.environment(context, driver) + MEMORY + detailedLogs(context) + Drivers.overrides(context, driver)
 
-    fun detailedLogs(context: Context) =
-        if (Settings(context).detailedLogs) mapOf(DETAILED_LOGS to "1", "MESA_DEBUG" to "1") else emptyMap()
+    fun detailedLogs(context: Context): ProcessEnvironment =
+        if (Settings(context).detailedLogs) ProcessEnvironment(variables = mapOf(DETAILED_LOGS to "1", "MESA_DEBUG" to "1"))
+        else ProcessEnvironment.EMPTY
 
     /**
      * The layer stands in front of the OpenGL and EGL SDL would load, and loads them itself. Android tells an app nothing
@@ -38,18 +41,23 @@ internal object GameEnvironment {
      * unless Low needs it. The ASTC it makes for a GPU without BC is kept for the next start: making it took 24 s on a
      * vivo X200 Ultra.
      */
-    fun layer(environment: Map<String, String>, paths: Paths, route: Route, low: Boolean, astc: Boolean = false):
-            Map<String, String> {
+    fun layer(environment: ProcessEnvironment, paths: Paths, route: Route, low: Boolean, astc: Boolean = false):
+            ProcessEnvironment {
         val counted = route != Route.CPU
         if (!counted && !low) return environment
-        return environment + mapOf(
-            LOW_GL to (environment[SDL_GL] ?: "libGL.so.1"),
-            LOW_EGL to (environment[SDL_EGL] ?: "libEGL.so.1"),
-            SDL_GL to paths.glLayer.path,
-            SDL_EGL to paths.glLayer.path) +
-            listOfNotNull(if (low) LOW_HALF to "1" else null, if (counted) GPU_MEMORY to paths.gpuMemory.path else null,
-                          if (astc) LOW_ASTC to paths.astcCache.path else null,
-                          if (astc) LOW_ASTC_PINS to paths.atlasCacheNames.path else null)
+        val extra = LinkedHashMap<String, String>().apply {
+            put(LOW_GL, environment[SDL_GL] ?: "libGL.so.1")
+            put(LOW_EGL, environment[SDL_EGL] ?: "libEGL.so.1")
+            put(SDL_GL, paths.glLayer.path)
+            put(SDL_EGL, paths.glLayer.path)
+            if (low) put(LOW_HALF, "1")
+            if (counted) put(GPU_MEMORY, paths.gpuMemory.path)
+            if (astc) {
+                put(LOW_ASTC, paths.astcCache.path)
+                put(LOW_ASTC_PINS, paths.atlasCacheNames.path)
+            }
+        }
+        return environment + extra
     }
 
     /** Merges typed environments while keeping distinct `LD_PRELOAD` entries ordered. */
@@ -57,11 +65,4 @@ internal object GameEnvironment {
         base: ProcessEnvironment,
         vararg extras: ProcessEnvironment,
     ): ProcessEnvironment = extras.fold(base) { acc, extra -> acc.merge(extra) }
-
-    /** Merges environment maps while concatenating distinct `LD_PRELOAD` entries with `:`. */
-    internal fun mergeEnvironment(base: Map<String, String>, vararg extras: Map<String, String>): Map<String, String> =
-        mergeEnvironment(
-            ProcessEnvironment.fromMap(base),
-            *extras.map(ProcessEnvironment::fromMap).toTypedArray(),
-        ).toMap()
 }

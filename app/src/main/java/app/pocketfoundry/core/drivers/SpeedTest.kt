@@ -1,6 +1,7 @@
 package app.pocketfoundry.core.drivers
 
 import android.content.Context
+import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.runtime.Program
 import app.pocketfoundry.core.system.Paths
 import app.pocketfoundry.core.system.X11Prefs
@@ -50,7 +51,7 @@ object SpeedTest {
 
     fun scales(x11: X11Prefs) = x11.resolutionScales.filter { it >= x11.defaultResolutionScale }
 
-    fun measure(context: Context, paths: Paths, driver: String, environment: Map<String, String>): Run {
+    fun measure(context: Context, paths: Paths, driver: String, environment: ProcessEnvironment): Run {
         val x11 = X11Prefs(context)
         val sizes = scales(x11).let { listOf(it.first(), it.last()).distinct() }.map(x11::gameSize)
         CheckLog.note(paths, PART)

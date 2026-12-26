@@ -3,6 +3,7 @@ package app.pocketfoundry.core.drivers
 import android.content.Context
 import app.pocketfoundry.core.drivers.CheckRecord.Companion.NO_WAY
 import app.pocketfoundry.core.logs.ScreenLog
+import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.runtime.Runtime
 import app.pocketfoundry.core.system.Paths
 
@@ -112,10 +113,10 @@ object DriverCheck {
         return if (drew) Found.Wrong else Found.Failed
     }
 
-    class Applied(val environment: Map<String, String>, val opens: Boolean = true, val keepsCache: Boolean = true,
+    class Applied(val environment: ProcessEnvironment, val opens: Boolean = true, val keepsCache: Boolean = true,
                   val gpuCompression: Boolean? = null)
 
-    fun applied(context: Context, paths: Paths, driver: String, environment: Map<String, String>): Applied {
+    fun applied(context: Context, paths: Paths, driver: String, environment: ProcessEnvironment): Applied {
         if (!Route.of(paths, driver).checked) return Applied(environment)
         if (HIDE in environment) return Applied(environment, gpuCompression = false)
         val found = kept(context, driver) ?: runCheck(context, paths, driver, environment)
@@ -125,7 +126,7 @@ object DriverCheck {
     }
 
     /** MobileGlues isn't checked, but its speed test finds one that would crash or draw nothing in the game. */
-    fun needed(context: Context, paths: Paths, driver: String, environment: Map<String, String>): Boolean {
+    fun needed(context: Context, paths: Paths, driver: String, environment: ProcessEnvironment): Boolean {
         val route = Route.of(paths, driver)
         return kept(context, driver) == null &&
             (route.gles || route.checked && HIDE !in environment)
@@ -146,8 +147,8 @@ object DriverCheck {
 
     fun cacheMaker(context: Context, driver: String) = "$driver · ${version(context, driver)}"
 
-    internal fun withFindings(environment: Map<String, String>, found: CheckRecord,
-                              way: (String, Map<String, String>) -> Map<String, String>): Map<String, String> {
+    internal fun withFindings(environment: ProcessEnvironment, found: CheckRecord,
+                              way: (String, ProcessEnvironment) -> Map<String, String>): ProcessEnvironment {
         var base = if (found.timelines) withTimelines(environment) else environment
         if (found.openGL33) base = withOpenGL33(base)
         val withOff = hiding(base, found.off)
@@ -157,7 +158,7 @@ object DriverCheck {
         return found.tiler?.let { withReadback + (TILER_IR to it) } ?: withReadback
     }
 
-    private fun forGame(paths: Paths, driver: String, environment: Map<String, String>, found: CheckRecord) =
+    private fun forGame(paths: Paths, driver: String, environment: ProcessEnvironment, found: CheckRecord) =
         withFindings(environment, found) { way, over -> Drivers.textureWay(paths, driver, over, way) }
 
     fun kept(context: Context, driver: String): CheckRecord? =
@@ -167,19 +168,19 @@ object DriverCheck {
     internal fun kept(records: DriverRecords, driver: String, version: String): CheckRecord? =
         records.check(driver)?.takeIf { it.version == version }
 
-    private fun hiding(environment: Map<String, String>, off: List<String>) =
+    private fun hiding(environment: ProcessEnvironment, off: List<String>) =
         if (off.isEmpty()) environment else environment + (HIDE to off.joinToString(","))
 
     /** Vulkan layers listed first sit above. */
-    private fun withTimelines(environment: Map<String, String>) = environment +
+    private fun withTimelines(environment: ProcessEnvironment) = environment +
         ("VK_INSTANCE_LAYERS" to listOfNotNull(TIMELINE_LAYER, environment["VK_INSTANCE_LAYERS"]).joinToString(":"))
 
     /** Options can override extensions too. */
-    private fun withOpenGL33(environment: Map<String, String>) = environment + OPENGL_33 +
+    private fun withOpenGL33(environment: ProcessEnvironment) = environment + OPENGL_33 +
         ("MESA_EXTENSION_OVERRIDE" to listOfNotNull(environment["MESA_EXTENSION_OVERRIDE"],
                                                     OPENGL_33["MESA_EXTENSION_OVERRIDE"]).joinToString(" "))
 
-    fun runCheck(context: Context, paths: Paths, driver: String, environment: Map<String, String>,
+    fun runCheck(context: Context, paths: Paths, driver: String, environment: ProcessEnvironment,
                  onStep: (String, Float) -> Unit = { _, _ -> }): CheckRecord =
         Check(context, paths, driver, onStep).run(environment)
 
@@ -187,7 +188,7 @@ object DriverCheck {
                         val onStep: (String, Float) -> Unit) {
         private val route = Route.of(paths, driver)
 
-        fun run(environment: Map<String, String>): CheckRecord {
+        fun run(environment: ProcessEnvironment): CheckRecord {
             if (!route.checked) return timeOnly(environment)
             ScreenLog.add("driver check: drawing a test picture")
             val start = CheckLog.start(context, paths, driver, "check")
@@ -211,7 +212,7 @@ object DriverCheck {
             return keep(start, withMemory(record, CheckLog.since(paths, start)))
         }
 
-        private fun draw(environment: Map<String, String>): Drawing {
+        private fun draw(environment: ProcessEnvironment): Drawing {
             val ran = CheckLog.runLogged(paths, driver, listOf(paths.driverCheck.path), environment, TIMEOUT_S, ANSWERS)
             val result = when (ran.exit?.status) {
                 null -> Result.HUNG
@@ -223,7 +224,7 @@ object DriverCheck {
             return Drawing(result, ran.output)
         }
 
-        private fun textures(drawn: Map<String, String>, record: CheckRecord): CheckRecord {
+        private fun textures(drawn: ProcessEnvironment, record: CheckRecord): CheckRecord {
             val ways = route.textureWays(paths, drawn)
             var best: Pair<TextureWay, Atlases>? = null
             var bestRank = -1
@@ -255,13 +256,13 @@ object DriverCheck {
                                atlasMb = atlases.takesMb, atlasOf = atlases.compressedMb)
         }
 
-        private fun timeSpeed(environment: Map<String, String>, record: CheckRecord): CheckRecord {
+        private fun timeSpeed(environment: ProcessEnvironment, record: CheckRecord): CheckRecord {
             onStep("speed", 0.7f)
             val game = forGame(paths, driver, environment, record)
             val readbacks = if (game["MESA_VK_WSI_DEBUG"] == "sw") listOf("0", "1") else listOf(null)
             val timed = readbacks.map { mode ->
-                mode to SpeedTest.measure(context, paths, driver,
-                                          game + listOfNotNull(mode?.let { SW_READBACK to it })).measured
+                val env = mode?.let { game + (SW_READBACK to it) } ?: game
+                mode to SpeedTest.measure(context, paths, driver, env).measured
             }
             val (readback, speed) = timed.filter { it.second.isNotEmpty() }
                 .minByOrNull { (_, measured) -> measured.sumOf { it.ms } } ?: timed.first()
@@ -269,7 +270,7 @@ object DriverCheck {
             return record.copy(swReadback = readback, speed = speed)
         }
 
-        private fun iconUploads(environment: Map<String, String>, record: CheckRecord): CheckRecord {
+        private fun iconUploads(environment: ProcessEnvironment, record: CheckRecord): CheckRecord {
             val game = forGame(paths, driver, environment, record)
             val own = game[TILER_IR] ?: return record
             onStep(ICON_UPLOADS, 0.9f)
@@ -286,7 +287,7 @@ object DriverCheck {
             return record.copy(tilerLost = true)
         }
 
-        private fun timeOnly(environment: Map<String, String>): CheckRecord {
+        private fun timeOnly(environment: ProcessEnvironment): CheckRecord {
             val start = CheckLog.start(context, paths, driver, "speed test only")
             onStep("speed", 0.1f)
             val run = SpeedTest.measure(context, paths, driver, environment)
@@ -315,8 +316,8 @@ object DriverCheck {
 
     internal class Drawing(val result: Result, val output: String)
 
-    internal fun drawSearch(environment: Map<String, String>, phone: Boolean, note: (String) -> Unit,
-                            draw: (List<String>, Map<String, String>) -> Drawing): Drawn {
+    internal fun drawSearch(environment: ProcessEnvironment, phone: Boolean, note: (String) -> Unit,
+                            draw: (List<String>, ProcessEnvironment) -> Drawing): Drawn {
         var base = environment
         var timelines = false
         var openGL33 = false
@@ -394,6 +395,6 @@ object DriverCheck {
                 Drivers.overrides(context, driver), TILER_IR in Drivers.environment(context, driver))
 
     /** Only drivers with the tiler setting are checked again for the icon uploads. */
-    internal fun version(runtime: String, phoneDriver: String, overrides: Map<String, String>, tiler: Boolean = false) =
-        listOfNotNull(REVISION, runtime, phoneDriver, overrides, ICON_UPLOADS.takeIf { tiler }).joinToString(" · ")
+    internal fun version(runtime: String, phoneDriver: String, overrides: ProcessEnvironment, tiler: Boolean = false) =
+        listOfNotNull(REVISION, runtime, phoneDriver, overrides.toMap(), ICON_UPLOADS.takeIf { tiler }).joinToString(" · ")
 }

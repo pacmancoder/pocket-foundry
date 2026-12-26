@@ -3,6 +3,7 @@ package app.pocketfoundry.core.drivers
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.system.Http
 import app.pocketfoundry.core.system.Paths
 import app.pocketfoundry.core.system.TAG
@@ -24,7 +25,7 @@ import java.util.concurrent.ConcurrentHashMap
 object Catalog {
     enum class Kind { VULKAN, OPENGL, CPU, GLES, LTW }
 
-    class Setting(val id: String, val label: String, val about: String, val env: Map<String, String>)
+    class Setting(val id: String, val label: String, val about: String, val env: ProcessEnvironment)
 
     /** An older app would pass the X server's settings (TERMUX_X11_*, Session) to the game instead. */
     internal val APP_SETTINGS = mapOf(
@@ -34,7 +35,7 @@ object Catalog {
         "turnip" to listOf(Setting("flip", "Show frames directly",
                                    "Faster at high resolutions: the screen shows the game's frames itself instead of " +
                                    "copying each one. Turn it off if the screen flashes.",
-                                   mapOf("TERMUX_X11_FORCE_FLIP" to "1"))),
+                                   ProcessEnvironment(variables = mapOf("TERMUX_X11_FORCE_FLIP" to "1")))),
     )
 
     class Test(val phone: String, val gpu: String, val android: Int?, val result: String, val fps: String?)
@@ -51,9 +52,10 @@ object Catalog {
         val family = json.optJSONObject("family")?.optString("name").orEmpty()
         val familyGpus = json.optJSONObject("family")?.optJSONArray("gpus")?.strings().orEmpty()
         val androidMin = androidMin(json)
-        val env = json.optJSONObject("env").toMap()
+        val env = json.optJSONObject("env").toProcessEnvironment()
         val settings = json.optJSONArray("settings")?.objects().orEmpty().map {
-            Setting(it.getString("id"), it.getString("label"), it.optString("about"), it.optJSONObject("env").toMap())
+            Setting(it.getString("id"), it.getString("label"), it.optString("about"),
+                    it.optJSONObject("env").toProcessEnvironment())
         }.let { listed -> listed + APP_SETTINGS[id].orEmpty().filter { own -> listed.none { it.id == own.id } } }
         val testing = json.optBoolean("testing")
         val tested = json.optJSONArray("tested")?.objects().orEmpty().map {
@@ -84,7 +86,7 @@ object Catalog {
     }
 
     class Fix(val id: String, val name: String, val drivers: List<String>, val gpus: List<String>, val androidMin: Int,
-              val env: Map<String, String>)
+              val env: ProcessEnvironment)
 
     class Contents(val drivers: List<Entry>, val fixes: List<Fix>) {
         fun find(id: String) = drivers.firstOrNull { it.id == id }
@@ -162,7 +164,7 @@ object Catalog {
             runCatching {
                 Fix(it.getString("id"), it.optString("name"), it.getJSONArray("drivers").strings(),
                     it.getJSONArray("gpus").strings(), androidMin(it),
-                    it.getJSONObject("env").toMap())
+                    it.getJSONObject("env").toProcessEnvironment())
             }.getOrNull()
         }
         return Contents(drivers, fixes)
@@ -176,8 +178,8 @@ object Catalog {
     fun fixesFor(contents: Contents, driver: String, gpu: String?, android: Int): List<Fix> =
         contents.fixes.filter { driver in it.drivers && fits(it.gpus, it.androidMin, gpu, android) }
 
-    fun fixes(contents: Contents, driver: String, gpu: String?, android: Int): Map<String, String> =
-        fixesFor(contents, driver, gpu, android).fold(emptyMap()) { env, fix -> env + fix.env }
+    fun fixes(contents: Contents, driver: String, gpu: String?, android: Int): ProcessEnvironment =
+        fixesFor(contents, driver, gpu, android).fold(ProcessEnvironment.EMPTY) { env, fix -> env + fix.env }
 
     private fun fits(gpus: List<String>, androidMin: Int, gpu: String?, android: Int) =
         gpu != null && android >= androidMin && gpus.any { matches(it, gpu) }
@@ -193,6 +195,15 @@ object Catalog {
 
     private fun androidMin(json: JSONObject) = json.optJSONObject("android")?.optInt("min") ?: 0
 
-    private fun JSONObject?.toMap(): Map<String, String> =
-        this?.keys()?.asSequence()?.associateWith { getString(it) }.orEmpty()
+    private fun JSONObject?.toProcessEnvironment(): ProcessEnvironment {
+        if (this == null) return ProcessEnvironment.EMPTY
+        val vars = LinkedHashMap<String, String>()
+        val preloads = LinkedHashSet<String>()
+        for (key in keys()) {
+            val value = getString(key)
+            if (key == ProcessEnvironment.LD_PRELOAD) preloads.addAll(ProcessEnvironment.splitPreloadValue(value))
+            else vars[key] = value
+        }
+        return ProcessEnvironment(vars, preloads.toList())
+    }
 }

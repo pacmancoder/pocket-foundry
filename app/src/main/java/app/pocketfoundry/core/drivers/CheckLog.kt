@@ -1,6 +1,7 @@
 package app.pocketfoundry.core.drivers
 
 import android.content.Context
+import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.runtime.Program
 import app.pocketfoundry.core.system.Paths
 
@@ -24,7 +25,7 @@ internal object CheckLog {
 
     fun note(paths: Paths, line: String) = paths.driverCheckLog.appendText("$MARK$line\n")
 
-    fun runLogged(paths: Paths, driver: String, command: List<String>, environment: Map<String, String>,
+    fun runLogged(paths: Paths, driver: String, command: List<String>, environment: ProcessEnvironment,
                   timeoutS: Long, answers: Set<Int>): Ran {
         val log = paths.driverCheckLog
         val start = log.readText().length

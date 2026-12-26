@@ -31,6 +31,6 @@ $CXX -shared -o "$LIB/libpocketfoundry-low.so" "$OBJ"/*.o -static-libstdc++ -sta
 $CC $CFLAGS -fPIC -shared -fno-omit-frame-pointer -ftls-model=initial-exec -o "$LIB/libpocketfoundry-cold.so" \
     "$RUNTIME/programs/pocketfoundry-cold.c" -ldl -lpthread
 $CC $CFLAGS -mbranch-protection=standard -fPIC -shared -o "$LIB/libpocketfoundry-steam.so" \
-    "$RUNTIME/programs/pocketfoundry-steam.c" -ldl
+    "$RUNTIME/programs/pocketfoundry-steam.c"
 $STRIP "$BIN"/* "$LIB"/*
 echo "built: $(file -b "$BIN/pocketfoundry-wm")"
