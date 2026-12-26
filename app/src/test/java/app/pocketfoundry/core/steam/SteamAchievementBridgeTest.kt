@@ -1,6 +1,5 @@
 package app.pocketfoundry.core.steam
 
-import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.system.Paths
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -192,16 +191,16 @@ class SteamAchievementBridgeTest {
         val root = Files.createTempDirectory("pf-steam-env").toFile()
         try {
             val paths = Paths(File(root, "files"), File(root, "lib"))
-            assertEquals(ProcessEnvironment.EMPTY, SteamAchievementBridge.environment(paths, enabled = false))
-            assertEquals(ProcessEnvironment.EMPTY, SteamAchievementBridge.environment(paths, enabled = true))
+            assertEquals(emptyMap<String, String>(), SteamAchievementBridge.environment(paths, enabled = false))
+            assertEquals(emptyMap<String, String>(), SteamAchievementBridge.environment(paths, enabled = true))
 
             paths.steamAchievements.parentFile!!.mkdirs()
             paths.steamAchievements.writeBytes(byteArrayOf(1))
-            assertEquals(ProcessEnvironment.EMPTY, SteamAchievementBridge.environment(paths, enabled = false))
+            assertEquals(emptyMap<String, String>(), SteamAchievementBridge.environment(paths, enabled = false))
             assertEquals(
-                ProcessEnvironment(
-                    variables = mapOf(SteamAchievementBridge.SOCKET_ENV to paths.steamSocket.path),
-                    preloads = listOf(paths.steamAchievements.path),
+                mapOf(
+                    "LD_PRELOAD" to paths.steamAchievements.path,
+                    SteamAchievementBridge.SOCKET_ENV to paths.steamSocket.path,
                 ),
                 SteamAchievementBridge.environment(paths, enabled = true),
             )

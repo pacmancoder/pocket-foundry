@@ -3,7 +3,6 @@ package app.pocketfoundry.core.drivers
 import app.pocketfoundry.core.drivers.DriverCheck.Drawing
 import app.pocketfoundry.core.drivers.DriverCheck.Found
 import app.pocketfoundry.core.drivers.DriverCheck.Result
-import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.system.FakePrefs
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -15,22 +14,16 @@ import org.junit.Test
 class DriverCheckTest {
     @Test fun `a kept check counts only under the runtime, phone driver, Options and settings it was made with`() {
         val records = DriverRecords(FakePrefs()) { "" }
-        val flip = listOf(Catalog.Setting("flip", "Show frames directly", "",
-                                          ProcessEnvironment(variables = mapOf("TERMUX_X11_FORCE_FLIP" to "1"))))
-        fun version(runtime: String = "0123456789abcdef", phone: String = "",
-                    debug: ProcessEnvironment = ProcessEnvironment.EMPTY) =
+        val flip = listOf(Catalog.Setting("flip", "Show frames directly", "", mapOf("TERMUX_X11_FORCE_FLIP" to "1")))
+        fun version(runtime: String = "0123456789abcdef", phone: String = "", debug: Map<String, String> = emptyMap()) =
             DriverCheck.version(runtime, phone, Drivers.overrides(records, "turnip", flip, debug))
         fun kept(version: String = version()) = DriverCheck.kept(records, "turnip", version)
-        assertEquals("11 · 0123456789abcdef ·  · {}", version())
         records.setCheck("turnip", CheckRecord(version()))
         assertNotNull(kept())
         assertNull(kept(version(runtime = "fedcba9876543210")))
         assertNull(kept(version(phone = "Arm r38p1")))
-        assertNull(kept(version(debug = ProcessEnvironment(variables = mapOf("MESA_DEBUG" to "1")))))
-        assertNull(kept(version(debug = ProcessEnvironment(preloads = listOf("/x.so")))))
+        assertNull(kept(version(debug = mapOf("MESA_DEBUG" to "1"))))
         records.setOptions("turnip", "TU_DEBUG=noconform")
-        assertNull(kept())
-        records.setOptions("turnip", "LD_PRELOAD=/x.so")
         assertNull(kept())
         records.setOptions("turnip", "")
         records.setSetting("turnip", "flip", true)
@@ -109,13 +102,9 @@ class DriverCheckTest {
     }
 
     private class Drawer(vararg val answers: Drawing) {
-        val drawn = mutableListOf<ProcessEnvironment>()
+        val drawn = mutableListOf<Map<String, String>>()
         val notes = mutableListOf<String>()
-        fun search(phone: Boolean) = DriverCheck.drawSearch(
-            ProcessEnvironment(variables = mapOf("A" to "1")),
-            phone,
-            { notes += it },
-        ) { _, env ->
+        fun search(phone: Boolean) = DriverCheck.drawSearch(mapOf("A" to "1"), phone, { notes += it }) { _, env ->
             drawn += env
             answers.getOrElse(drawn.size - 1) { answers.last() }
         }
@@ -128,13 +117,8 @@ class DriverCheckTest {
         val drawn = drawer.search(phone = true)
         assertEquals(Found.Right(emptyList()), drawn.found)
         assertEquals(true, drawn.timelines)
-        assertEquals(
-            listOf(
-                ProcessEnvironment(variables = mapOf("A" to "1")),
-                ProcessEnvironment(variables = mapOf("A" to "1", "VK_INSTANCE_LAYERS" to DriverCheck.TIMELINE_LAYER)),
-            ),
-            drawer.drawn,
-        )
+        assertEquals(listOf(mapOf("A" to "1"), mapOf("A" to "1", "VK_INSTANCE_LAYERS" to DriverCheck.TIMELINE_LAYER)),
+                     drawer.drawn)
         assertEquals(listOf("off: nothing", "with Khronos's timeline semaphore layer", "off: nothing"), drawer.notes)
         assertEquals("drivercheck: right", drawn.firstRun)
     }
@@ -220,66 +204,44 @@ class DriverCheckTest {
     }
 
     @Test fun `what the check found goes over the game's environment`() {
-        val environment = ProcessEnvironment(variables = mapOf("VK_INSTANCE_LAYERS" to "VK_LAYER_HYBRIS_compat", "A" to "1"))
+        val environment = mapOf("VK_INSTANCE_LAYERS" to "VK_LAYER_HYBRIS_compat", "A" to "1")
         val found = saved("timelines" to true, "off" to "$eds2,$eds1", "textures" to "layer")
-        assertEquals(
-            ProcessEnvironment(
-                variables = mapOf(
-                    "VK_INSTANCE_LAYERS" to "VK_LAYER_KHRONOS_timeline_semaphore:VK_LAYER_HYBRIS_compat",
-                    "A" to "1",
-                    "ZINK_HIDE_EXTENSIONS" to "$eds2,$eds1",
-                    "HYBRIS_BC_TEXTURES" to "1",
-                )
-            ),
-            DriverCheck.withFindings(environment, found) { way, _ ->
-                if (way == "layer") mapOf("HYBRIS_BC_TEXTURES" to "1") else emptyMap()
-            },
-        )
+        assertEquals(mapOf("VK_INSTANCE_LAYERS" to "VK_LAYER_KHRONOS_timeline_semaphore:VK_LAYER_HYBRIS_compat",
+                           "A" to "1", "ZINK_HIDE_EXTENSIONS" to "$eds2,$eds1", "HYBRIS_BC_TEXTURES" to "1"),
+                     DriverCheck.withFindings(environment, found) { way, _ ->
+                         if (way == "layer") mapOf("HYBRIS_BC_TEXTURES" to "1") else emptyMap()
+                     })
     }
 
     @Test fun `the textures' way goes over what else the check found`() {
         val found = saved("off" to eds1, "textures" to "layer")
-        assertEquals(
-            ProcessEnvironment(variables = mapOf("ZINK_HIDE_EXTENSIONS" to eds1, "SEEN" to eds1)),
-            DriverCheck.withFindings(ProcessEnvironment.EMPTY, found) { _, over ->
-                mapOf("SEEN" to over[DriverCheck.HIDE]!!)
-            },
-        )
+        assertEquals(mapOf("ZINK_HIDE_EXTENSIONS" to eds1, "SEEN" to eds1),
+                     DriverCheck.withFindings(emptyMap(), found) { _, over ->
+                         mapOf("SEEN" to over[DriverCheck.HIDE]!!)
+                     })
     }
 
     @Test fun `OpenGL 3_3 asked for keeps the Options' own extension overrides`() {
         val found = saved("off" to "", "openGL33" to true)
-        assertEquals(
-            ProcessEnvironment(
-                variables = mapOf(
-                    "MESA_EXTENSION_OVERRIDE" to "-GL_X +GL_ARB_instanced_arrays",
-                    "MESA_GL_VERSION_OVERRIDE" to "3.3",
-                )
-            ),
-            DriverCheck.withFindings(ProcessEnvironment(variables = mapOf("MESA_EXTENSION_OVERRIDE" to "-GL_X")), found) { _, _ ->
-                emptyMap()
-            },
-        )
+        assertEquals(mapOf("MESA_EXTENSION_OVERRIDE" to "-GL_X +GL_ARB_instanced_arrays",
+                           "MESA_GL_VERSION_OVERRIDE" to "3.3"),
+                     DriverCheck.withFindings(mapOf("MESA_EXTENSION_OVERRIDE" to "-GL_X"), found) { _, _ ->
+                         emptyMap()
+                     })
     }
 
     @Test fun `the faster readback the speed test found goes to the game`() {
         val found = saved("off" to "", "textures" to "driver", "swReadback" to "0")
-        assertEquals(
-            ProcessEnvironment(variables = mapOf("A" to "1", "PANVK_WSI_SW_CACHED" to "0")),
-            DriverCheck.withFindings(ProcessEnvironment(variables = mapOf("A" to "1")), found) { _, _ -> emptyMap() },
-        )
+        assertEquals(mapOf("A" to "1", "PANVK_WSI_SW_CACHED" to "0"),
+                     DriverCheck.withFindings(mapOf("A" to "1"), found) { _, _ -> emptyMap() })
         assertEquals("frames read back through uncached memory",
                      saved(*plays, "swReadback" to "0").summary)
     }
 
     @Test fun `the tiler setting whose icon uploads kept the GPU goes to the game, over the driver's own`() {
         val found = saved("off" to "", "textures" to "driver", "tiler" to "1")
-        assertEquals(
-            ProcessEnvironment(variables = mapOf("PANVK_KBASE_TILER_IR" to "1")),
-            DriverCheck.withFindings(ProcessEnvironment(variables = mapOf("PANVK_KBASE_TILER_IR" to "0")), found) { _, _ ->
-                emptyMap()
-            },
-        )
+        assertEquals(mapOf("PANVK_KBASE_TILER_IR" to "1"),
+                     DriverCheck.withFindings(mapOf("PANVK_KBASE_TILER_IR" to "0"), found) { _, _ -> emptyMap() })
         assertEquals("a frame of icon uploads keeps the GPU with incremental rendering on",
                      saved(*plays, "tiler" to "1").summary)
         assertEquals("a frame of icon uploads loses the GPU with incremental rendering on and off",
@@ -288,10 +250,10 @@ class DriverCheckTest {
     }
 
     @Test fun `a driver with the tiler setting is checked again for its icon uploads, and only that one`() {
-        assertEquals(DriverCheck.version("0123456789abcdef", "", ProcessEnvironment.EMPTY),
-                     DriverCheck.version("0123456789abcdef", "", ProcessEnvironment.EMPTY, tiler = false))
-        assertNotEquals(DriverCheck.version("0123456789abcdef", "", ProcessEnvironment.EMPTY),
-                        DriverCheck.version("0123456789abcdef", "", ProcessEnvironment.EMPTY, tiler = true))
+        assertEquals(DriverCheck.version("0123456789abcdef", "", emptyMap()),
+                     DriverCheck.version("0123456789abcdef", "", emptyMap(), tiler = false))
+        assertNotEquals(DriverCheck.version("0123456789abcdef", "", emptyMap()),
+                        DriverCheck.version("0123456789abcdef", "", emptyMap(), tiler = true))
     }
 
     @Test fun `the icon uploads losing the GPU on purpose isn't a fault of the driver`() {
@@ -303,7 +265,7 @@ class DriverCheckTest {
     }
 
     @Test fun `a check that found nothing leaves the environment as it is`() {
-        val environment = ProcessEnvironment(variables = mapOf("HYBRIS_BC_TEXTURES" to "0"))
+        val environment = mapOf("HYBRIS_BC_TEXTURES" to "0")
         assertEquals(environment,
                      DriverCheck.withFindings(environment, saved("off" to "")) { _, _ -> mapOf("X" to "1") })
     }

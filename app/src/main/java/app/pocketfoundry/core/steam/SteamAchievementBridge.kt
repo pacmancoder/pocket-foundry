@@ -3,7 +3,6 @@ package app.pocketfoundry.core.steam
 import android.content.Context
 import android.util.Log
 import app.pocketfoundry.core.logs.ScreenLog
-import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.runtime.Sdl
 import app.pocketfoundry.core.system.Cancel
 import app.pocketfoundry.core.system.Paths
@@ -53,17 +52,17 @@ object SteamAchievementBridge {
     private var activeFlush: ActiveFlush? = null
     private var deferredWhileSyncing = false
 
-    fun environment(context: Context, paths: Paths): ProcessEnvironment =
+    fun environment(context: Context, paths: Paths): Map<String, String> =
         environment(paths, Settings(context).steamAchievements)
 
-    internal fun environment(paths: Paths, enabled: Boolean): ProcessEnvironment =
+    internal fun environment(paths: Paths, enabled: Boolean): Map<String, String> =
         if (enabled && paths.steamAchievements.exists()) {
-            ProcessEnvironment(
-                variables = mapOf(SOCKET_ENV to paths.steamSocket.path),
-                preloads = listOf(paths.steamAchievements.path),
+            mapOf(
+                "LD_PRELOAD" to paths.steamAchievements.path,
+                SOCKET_ENV to paths.steamSocket.path,
             )
         } else {
-            ProcessEnvironment.EMPTY
+            emptyMap()
         }
 
     fun start(context: Context) {

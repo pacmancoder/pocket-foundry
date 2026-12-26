@@ -3,7 +3,6 @@ package app.pocketfoundry.core.game
 import android.os.SystemClock
 import android.system.OsConstants
 import app.pocketfoundry.core.logs.ScreenLog
-import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.runtime.Program
 import app.pocketfoundry.core.system.Paths
 import java.io.File
@@ -24,7 +23,7 @@ internal object XServer {
 
     val running get() = server != null
 
-    fun start(paths: Paths, environment: ProcessEnvironment) {
+    fun start(paths: Paths, environment: Map<String, String>) {
         // A server that died with the app leaves these behind.
         paths.xSocket.delete()
         paths.xLock.delete()
@@ -36,7 +35,7 @@ internal object XServer {
             put("XKB_CONFIG_ROOT", paths.xkb.path)
             put("XLORIE_LIB", paths.xlorie.path)
             put("LORIE_SOCKET", paths.screenSocket.path)
-            putAll(environment.toMap())
+            putAll(environment)
         }
         val started = pb.redirectErrorStream(true).start()
         server = started

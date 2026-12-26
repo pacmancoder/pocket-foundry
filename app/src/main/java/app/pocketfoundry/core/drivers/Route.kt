@@ -1,6 +1,5 @@
 package app.pocketfoundry.core.drivers
 
-import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.system.Paths
 import java.io.File
 
@@ -20,23 +19,21 @@ enum class Route(
 
     val gles get() = this == MOBILEGLUES || this == LTW
 
-    fun environment(paths: Paths, id: String, vndk: () -> String): ProcessEnvironment = ProcessEnvironment(
-        variables = when (this) {
-            // The phone's driver may lack what Zink needs, like null descriptors on Mali.
-            PHONE -> mapOf("VK_DRIVER_FILES" to paths.hybrisIcd.path, "VK_LAYER_PATH" to paths.hybris.path,
-                           "VK_INSTANCE_LAYERS" to COMPAT_LAYER) + hybris(paths, vndk())
-            // Unless its swapchain can load libhybris, the screen copies or uploads every frame (pocket-foundry-drivers'
-            // mesa-x11-android-hardware-buffers.patch, in Turnip). A driver without the patch doesn't read it.
-            MESA_VULKAN -> hybris(paths, vndk()) + mapOf(
-                "VK_DRIVER_FILES" to DriverImport.icd(paths, id).path,
-                ANDROID_BUFFERS to hybrisCommon(paths).path)
-            // Imported drivers lack the app's wait-before-present patch.
-            IMPORTED -> mapOf("VK_DRIVER_FILES" to DriverImport.icd(paths, id).path, "MESA_VK_WSI_DEBUG" to "sw")
-            MESA_OPENGL, CPU -> emptyMap()
-            MOBILEGLUES -> mobileGlues(DriverImport.folder(paths, id), paths) + hybris(paths, vndk())
-            LTW -> ltw(DriverImport.folder(paths, id), paths) + hybris(paths, vndk())
-        }
-    )
+    fun environment(paths: Paths, id: String, vndk: () -> String): Map<String, String> = when (this) {
+        // The phone's driver may lack what Zink needs, like null descriptors on Mali.
+        PHONE -> mapOf("VK_DRIVER_FILES" to paths.hybrisIcd.path, "VK_LAYER_PATH" to paths.hybris.path,
+                       "VK_INSTANCE_LAYERS" to COMPAT_LAYER) + hybris(paths, vndk())
+        // Unless its swapchain can load libhybris, the screen copies or uploads every frame (pocket-foundry-drivers'
+        // mesa-x11-android-hardware-buffers.patch, in Turnip). A driver without the patch doesn't read it.
+        MESA_VULKAN -> hybris(paths, vndk()) + mapOf(
+            "VK_DRIVER_FILES" to DriverImport.icd(paths, id).path,
+            ANDROID_BUFFERS to hybrisCommon(paths).path)
+        // Imported drivers lack the app's wait-before-present patch.
+        IMPORTED -> mapOf("VK_DRIVER_FILES" to DriverImport.icd(paths, id).path, "MESA_VK_WSI_DEBUG" to "sw")
+        MESA_OPENGL, CPU -> emptyMap()
+        MOBILEGLUES -> mobileGlues(DriverImport.folder(paths, id), paths) + hybris(paths, vndk())
+        LTW -> ltw(DriverImport.folder(paths, id), paths) + hybris(paths, vndk())
+    }
 
     fun libraryPath(paths: Paths, id: String): List<File> = when {
         this == PHONE -> listOf(paths.lib)
@@ -48,7 +45,7 @@ enum class Route(
      * The phone's driver has the compat layer already. A driver's own stand-in hides from the layer what it lacks
      * (PANVK_DEBUG; the others have none), and only the phone's driver has Arm's own shader compiler.
      */
-    fun textureWays(paths: Paths, environment: ProcessEnvironment): List<TextureWay> {
+    fun textureWays(paths: Paths, environment: Map<String, String>): List<TextureWay> {
         val layer = TextureWay(TextureWay.LAYER, mapOf(CONVERTER to "1") + if (this == PHONE) emptyMap() else mapOf(
             "VK_LAYER_PATH" to listOfNotNull(environment["VK_LAYER_PATH"], paths.hybris.path).joinToString(":"),
             "VK_INSTANCE_LAYERS" to listOfNotNull(environment["VK_INSTANCE_LAYERS"], COMPAT_LAYER).joinToString(":"),
@@ -67,7 +64,7 @@ enum class Route(
      * Mesa unpacks the test picture's compressed squares itself, exactly. Drivers other than PanVK have no BC stand-in
      * of their own, and ignore PANVK_DEBUG.
      */
-    fun withoutStandIns(environment: ProcessEnvironment): Map<String, String> = when (this) {
+    fun withoutStandIns(environment: Map<String, String>): Map<String, String> = when (this) {
         PHONE -> mapOf(CONVERTER to "0")
         MESA_VULKAN, IMPORTED ->
             mapOf("PANVK_DEBUG" to listOfNotNull(environment["PANVK_DEBUG"], "no_bc_emul").joinToString(","))

@@ -11,19 +11,17 @@ import kotlin.concurrent.thread
 
 /** Other apps share the abstract socket namespace. */
 object Sdl {
-    fun environment(paths: Paths) = ProcessEnvironment(
-        variables = mapOf(
-            "SDL_VIDEO_DRIVER" to "x11",
-            "SDL3_DYNAMIC_API" to paths.sdl.path,
-            "SDL_AUDIO_DRIVER" to "pocketfoundry",
-            "POCKETFOUNDRY_AUDIO" to paths.audioSocket.path,
-            "POCKETFOUNDRY_INPUT" to paths.inputSocket.path,
-            "POCKETFOUNDRY_FRAME_RATE" to paths.frameRate.path,
-            "POCKETFOUNDRY_FRAMES" to paths.frames.path,
-            // SDL never filters the virtual pad. Where /dev/input is readable, SDL would also open the real pad and every
-            // press would count twice. No device has id 0000:0000.
-            "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT" to "0x0000/0x0000",
-        )
+    fun environment(paths: Paths) = mapOf(
+        "SDL_VIDEO_DRIVER" to "x11",
+        "SDL3_DYNAMIC_API" to paths.sdl.path,
+        "SDL_AUDIO_DRIVER" to "pocketfoundry",
+        "POCKETFOUNDRY_AUDIO" to paths.audioSocket.path,
+        "POCKETFOUNDRY_INPUT" to paths.inputSocket.path,
+        "POCKETFOUNDRY_FRAME_RATE" to paths.frameRate.path,
+        "POCKETFOUNDRY_FRAMES" to paths.frames.path,
+        // SDL never filters the virtual pad. Where /dev/input is readable, SDL would also open the real pad and every
+        // press would count twice. No device has id 0000:0000.
+        "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT" to "0x0000/0x0000",
     )
 
     private val serving = HashSet<File>()

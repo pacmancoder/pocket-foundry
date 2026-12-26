@@ -1,6 +1,5 @@
 package app.pocketfoundry.core.drivers
 
-import app.pocketfoundry.core.runtime.ProcessEnvironment
 import app.pocketfoundry.core.system.Paths
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -23,44 +22,33 @@ class DriversTest {
     }
 
     @Test fun `options are NAME=value pairs split by any whitespace`() {
-        assertEquals(
-            ProcessEnvironment(variables = mapOf("TU_DEBUG" to "noconform", "MESA_VK_WSI_PRESENT_MODE" to "fifo", "ZINK_DEBUG" to "x")),
-            Drivers.parseOptions("TU_DEBUG=noconform\nMESA_VK_WSI_PRESENT_MODE=fifo\t  ZINK_DEBUG=x"),
-        )
+        assertEquals(mapOf("TU_DEBUG" to "noconform", "MESA_VK_WSI_PRESENT_MODE" to "fifo", "ZINK_DEBUG" to "x"),
+                     Drivers.parseOptions("TU_DEBUG=noconform\nMESA_VK_WSI_PRESENT_MODE=fifo\t  ZINK_DEBUG=x"))
     }
 
     @Test fun `empty text has no options`() {
-        assertEquals(ProcessEnvironment.EMPTY, Drivers.parseOptions(""))
-        assertEquals(ProcessEnvironment.EMPTY, Drivers.parseOptions("  \n\t "))
+        assertEquals(emptyMap<String, String>(), Drivers.parseOptions(""))
+        assertEquals(emptyMap<String, String>(), Drivers.parseOptions("  \n\t "))
     }
 
     @Test fun `an empty value is kept`() {
-        assertEquals(ProcessEnvironment(variables = mapOf("A" to "")), Drivers.parseOptions("A="))
+        assertEquals(mapOf("A" to ""), Drivers.parseOptions("A="))
     }
 
     @Test fun `the value keeps later equals signs`() {
-        assertEquals(ProcessEnvironment(variables = mapOf("A" to "b=c")), Drivers.parseOptions("A=b=c"))
+        assertEquals(mapOf("A" to "b=c"), Drivers.parseOptions("A=b=c"))
     }
 
     @Test fun `words that aren't NAME=value are dropped`() {
-        assertEquals(ProcessEnvironment(variables = mapOf("OK" to "1", "_x9" to "y")),
-                     Drivers.parseOptions("foo 1A=b =x A-B=c OK=1 _x9=y"))
+        assertEquals(mapOf("OK" to "1", "_x9" to "y"), Drivers.parseOptions("foo 1A=b =x A-B=c OK=1 _x9=y"))
     }
 
     @Test fun `the last of a repeated name wins`() {
-        assertEquals(ProcessEnvironment(variables = mapOf("A" to "2")), Drivers.parseOptions("A=1 A=2"))
+        assertEquals(mapOf("A" to "2"), Drivers.parseOptions("A=1 A=2"))
     }
 
     @Test fun `quotes don't join words`() {
-        assertEquals(ProcessEnvironment(variables = mapOf("A" to "'x")), Drivers.parseOptions("A='x y'"))
-    }
-
-    @Test fun `LD_PRELOAD options are split, deduplicated, and kept in preloads`() {
-        assertEquals(
-            ProcessEnvironment(variables = mapOf("A" to "1"), preloads = listOf("/a.so", "/b.so", "/c.so")),
-            Drivers.parseOptions("LD_PRELOAD=/a.so:/b.so A=1 LD_PRELOAD=/b.so:/c.so LD_PRELOAD="),
-        )
-        assertTrue(Drivers.parseOptions("LD_PRELOAD=").isEmpty())
+        assertEquals(mapOf("A" to "'x"), Drivers.parseOptions("A='x y'"))
     }
 
     private val gles = listOf("mobileglues")
@@ -157,46 +145,41 @@ class DriversTest {
          "file": {"url": "https://example.com/$id.tar.xz", "sha256": "00", "size": 1}}"""))
 
     @Test fun `a catalog Vulkan driver draws through Zink on it, with its own settings and the fixes for it`() {
-        val turnip = entry("turnip", "vulkan", """{"TU_DEBUG": "x", "LD_PRELOAD": "/lib/driver.so"}""")
-        val fixes = ProcessEnvironment(
-            variables = mapOf("FD_DEV_FEATURES" to "y"),
-            preloads = listOf("/lib/fix.so"),
-        )
-        val environment = Drivers.environment(paths, "turnip", turnip, fixes) { "33" }
+        val turnip = entry("turnip", "vulkan", """{"TU_DEBUG": "x"}""")
+        val environment = Drivers.environment(paths, "turnip", turnip, mapOf("FD_DEV_FEATURES" to "y")) { "33" }
         assertEquals("zink", environment["MESA_LOADER_DRIVER_OVERRIDE"])
         assertEquals(DriverImport.icd(paths, "turnip").path, environment["VK_DRIVER_FILES"])
         assertEquals("x", environment["TU_DEBUG"])
         assertEquals("y", environment["FD_DEV_FEATURES"])
-        assertEquals(listOf("/lib/driver.so", "/lib/fix.so"), environment.preloads)
         assertEquals(null, environment["MESA_VK_WSI_DEBUG"])
     }
 
     @Test fun `a catalog Vulkan driver can draw into Android hardware buffers, through libhybris`() {
-        val environment = Drivers.environment(paths, "turnip", entry("turnip", "vulkan"), ProcessEnvironment.EMPTY) { "33" }
+        val environment = Drivers.environment(paths, "turnip", entry("turnip", "vulkan"), emptyMap()) { "33" }
         assertEquals("/files/usr/lib/hybris/libhybris-common.so.1", environment["POCKETFOUNDRY_HYBRIS"])
         assertEquals(paths.androidProperties.path, environment["HYBRIS_PROPERTY_FILE"])
         assertEquals("33", environment["HYBRIS_VNDK_VERSION"])
-        val freedreno = Drivers.environment(paths, "freedreno", entry("freedreno", "opengl"), ProcessEnvironment.EMPTY) { "33" }
+        val freedreno = Drivers.environment(paths, "freedreno", entry("freedreno", "opengl"), emptyMap()) { "33" }
         assertEquals(null, freedreno["POCKETFOUNDRY_HYBRIS"])
     }
 
     @Test fun `a catalog OpenGL driver is its own Mesa, without Zink`() {
         val freedreno = entry("freedreno", "opengl", """{"MESA_LOADER_DRIVER_OVERRIDE": "kgsl"}""")
-        val environment = Drivers.environment(paths, "freedreno", freedreno, ProcessEnvironment.EMPTY)
+        val environment = Drivers.environment(paths, "freedreno", freedreno, emptyMap())
         assertEquals("kgsl", environment["MESA_LOADER_DRIVER_OVERRIDE"])
         assertEquals(null, environment["VK_DRIVER_FILES"])
     }
 
     @Test fun `every driver reads Mesa's per-application settings from the runtime, whatever path it was built for`() {
         for ((id, kind) in listOf("turnip" to "vulkan", "freedreno" to "opengl", "cpu" to "cpu")) {
-            val environment = Drivers.environment(paths, id, entry(id, kind, "{}"), ProcessEnvironment.EMPTY) { "33" }
+            val environment = Drivers.environment(paths, id, entry(id, kind, "{}"), emptyMap()) { "33" }
             assertEquals(id, paths.drirc.path, environment["DRIRC_CONFIGDIR"])
         }
     }
 
     @Test fun `the catalog's CPU driver is its own Mesa too, picked by the catalog's settings`() {
         val cpu = entry("cpu", "cpu", """{"MESA_LOADER_DRIVER_OVERRIDE": "llvmpipe", "LIBGL_ALWAYS_SOFTWARE": "1"}""")
-        val environment = Drivers.environment(paths, "cpu", cpu, ProcessEnvironment.EMPTY)
+        val environment = Drivers.environment(paths, "cpu", cpu, emptyMap())
         assertEquals("llvmpipe", environment["MESA_LOADER_DRIVER_OVERRIDE"])
         assertEquals("1", environment["LIBGL_ALWAYS_SOFTWARE"])
         assertEquals(null, environment["VK_DRIVER_FILES"])
@@ -204,7 +187,7 @@ class DriversTest {
 
     @Test fun `MobileGlues draws on the phone's OpenGL ES through libhybris, without Zink or Vulkan`() {
         val gles = entry("mobileglues", "gles", """{"MG_X": "1"}""")
-        val environment = Drivers.environment(paths, "mobileglues", gles, ProcessEnvironment(variables = mapOf("FIX" to "y"))) { "33" }
+        val environment = Drivers.environment(paths, "mobileglues", gles, mapOf("FIX" to "y")) { "33" }
         val folder = DriverImport.folder(paths, "mobileglues")
         assertEquals("1", environment["SDL_VIDEO_FORCE_EGL"])
         assertEquals(File(folder, "libmgx11.so").path, environment["SDL_EGL_LIBRARY"])
@@ -219,7 +202,7 @@ class DriversTest {
 
     @Test fun `LTW draws through the same shim, asking libhybris for an OpenGL ES context, on the GPUs it lists`() {
         val ltw = entry("ltw", "ltw")
-        val environment = Drivers.environment(paths, "ltw", ltw, ProcessEnvironment.EMPTY) { "33" }
+        val environment = Drivers.environment(paths, "ltw", ltw, emptyMap()) { "33" }
         val folder = DriverImport.folder(paths, "ltw")
         assertEquals(File(folder, "libmgx11.so").path, environment["SDL_EGL_LIBRARY"])
         assertEquals(File(folder, "libltw.so").path, environment["SDL_OPENGL_LIBRARY"])
@@ -246,13 +229,13 @@ class DriversTest {
     }
 
     @Test fun `the phone's driver keeps textures through its compat layer only`() {
-        val ways = Route.of(paths, Drivers.PHONE).textureWays(paths, ProcessEnvironment(variables = mapOf("A" to "1")))
+        val ways = Route.of(paths, Drivers.PHONE).textureWays(paths, mapOf("A" to "1"))
         assertEquals(listOf(TextureWay.LAYER), ways.map { it.saved })
         assertEquals(mapOf("HYBRIS_BC_TEXTURES" to "1"), ways.single().environment)
     }
 
     @Test fun `a Vulkan driver is tried as it is, then under the compat layer with its own stand-in off`() {
-        val environment = ProcessEnvironment(variables = mapOf("PANVK_DEBUG" to "sync", "MESA_VK_WSI_DEBUG" to "sw"))
+        val environment = mapOf("PANVK_DEBUG" to "sync", "MESA_VK_WSI_DEBUG" to "sw")
         val ways = Route.of(paths, "panvk-kbase-26").textureWays(paths, environment)
         assertEquals(listOf(TextureWay.DRIVER, TextureWay.LAYER, TextureWay.LAYER_VULKAN_13),
                      ways.map { it.saved })
@@ -266,22 +249,21 @@ class DriversTest {
     }
 
     @Test fun `the test picture draws with the drivers' stand-ins for BC off`() {
-        assertEquals(mapOf("HYBRIS_BC_TEXTURES" to "0"),
-                     Route.of(paths, Drivers.PHONE).withoutStandIns(ProcessEnvironment.EMPTY))
+        assertEquals(mapOf("HYBRIS_BC_TEXTURES" to "0"), Route.of(paths, Drivers.PHONE).withoutStandIns(emptyMap()))
         assertEquals(mapOf("PANVK_DEBUG" to "sync,no_bc_emul"),
-                     Route.of(paths, "panvk-kbase-26").withoutStandIns(ProcessEnvironment(variables = mapOf("PANVK_DEBUG" to "sync"))))
+                     Route.of(paths, "panvk-kbase-26").withoutStandIns(mapOf("PANVK_DEBUG" to "sync")))
         assertEquals(emptyMap<String, String>(),
-                     Route.of(installed("freedreno", "opengl"), "freedreno").withoutStandIns(ProcessEnvironment.EMPTY))
+                     Route.of(installed("freedreno", "opengl"), "freedreno").withoutStandIns(emptyMap()))
     }
 
     @Test fun `a driver with its own OpenGL keeps textures its own way only`() {
         val paths = installed("freedreno", "opengl")
         assertEquals(listOf(TextureWay.DRIVER),
-                     Route.of(paths, "freedreno").textureWays(paths, ProcessEnvironment.EMPTY).map { it.saved })
+                     Route.of(paths, "freedreno").textureWays(paths, emptyMap()).map { it.saved })
     }
 
     @Test fun `an imported driver draws through Zink on its own Vulkan driver, presenting in software`() {
-        val environment = Drivers.environment(paths, "my-turnip", null, ProcessEnvironment.EMPTY)
+        val environment = Drivers.environment(paths, "my-turnip", null, emptyMap())
         assertEquals("zink", environment["MESA_LOADER_DRIVER_OVERRIDE"])
         assertEquals(DriverImport.icd(paths, "my-turnip").path, environment["VK_DRIVER_FILES"])
         assertEquals("sw", environment["MESA_VK_WSI_DEBUG"])

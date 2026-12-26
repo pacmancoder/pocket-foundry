@@ -40,7 +40,7 @@ import kotlin.io.path.createTempDirectory
 /** C's spacing, line breaks and expressions can change without changing what it does; the names and values can't. */
 class ContractTest {
     private val sdl = read("runtime/sdl/pocketfoundry/SDL_pocketfoundry.c")
-    private val environment = Sdl.environment(Paths(File("/files"), File("/lib"))).variables
+    private val environment = Sdl.environment(Paths(File("/files"), File("/lib")))
 
     private fun read(path: String) = File("../$path").readText()
 
@@ -146,7 +146,7 @@ class ContractTest {
     @Test fun `the X server's settings in the drivers' checkboxes are names Termux X11 reads`() {
         val x11 = File("../third_party/termux-x11/lorie/src/main/cpp/lorie").walk()
             .filter { it.extension in setOf("c", "cpp", "h") }.joinToString("\n") { it.readText() }
-        val names = Catalog.APP_SETTINGS.values.flatten().flatMap { it.env.variables.keys }
+        val names = Catalog.APP_SETTINGS.values.flatten().flatMap { it.env.keys }
         assertTrue(names.isNotEmpty())
         for (name in names) assertCalls(x11, "getenv", name, "Termux:X11's X server")
     }
@@ -227,7 +227,7 @@ class ContractTest {
                             GameEnvironment.GPU_MEMORY)) {
             assertCalls(layer, "getenv", name, "pocketfoundry-low.c")
         }
-        val on = GameEnvironment.layer(ProcessEnvironment.EMPTY, paths, Route.PHONE, low = true)[GameEnvironment.LOW_HALF]!!
+        val on = GameEnvironment.layer(emptyMap(), paths, Route.PHONE, low = true)[GameEnvironment.LOW_HALF]!!
         assertTrue("pocketfoundry-low.c doesn't take $on for halving",
                    Regex("""strcmp\(\s*\w+\s*,\s*"${Regex.escape(on)}"\s*\)""").containsMatchIn(layer))
     }
