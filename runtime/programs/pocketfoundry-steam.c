@@ -51,29 +51,43 @@ static int valid_id(const char* name, size_t* out_len) {
     return 1;
 }
 
-static void send_event(const uint8_t* frame, size_t len) {
-    if (sock_addrlen == 0) return;
+static int send_event(const uint8_t* frame, size_t len) {
+    if (sock_addrlen == 0) {
+        errno = EINVAL;
+        return 0;
+    }
     const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd < 0) return;
+    if (fd < 0) return 0;
 
     int rc;
     do {
         rc = connect(fd, &sock_addr.sa, sock_addrlen);
     } while (rc < 0 && errno == EINTR);
 
+    int ok = 0;
+    int err = 0;
     if (rc == 0) {
         size_t sent = 0;
         while (sent < len) {
             const ssize_t n = send(fd, frame + sent, len - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
             if (n < 0) {
                 if (errno == EINTR) continue;
+                err = errno;
                 break;
             }
-            if (n == 0) break;
+            if (n == 0) {
+                err = EPIPE;
+                break;
+            }
             sent += (size_t)n;
         }
+        ok = sent == len;
+    } else {
+        err = errno;
     }
     close(fd);
+    if (!ok) errno = err;
+    return ok;
 }
 
 static void hook_unlock_achievement(void* self, const char* name) {
@@ -83,7 +97,13 @@ static void hook_unlock_achievement(void* self, const char* name) {
     if (valid_id(name, &id_len)) {
         uint8_t frame[PF_STEAM_MAX_FRAME_SIZE];
         const size_t frame_len = pf_steam_encode_unlock(frame, sizeof frame, name, id_len);
-        if (frame_len > 0) send_event(frame, frame_len);
+        if (frame_len > 0) {
+            if (send_event(frame, frame_len)) {
+                fprintf(stderr, "Steam achievements: unlock %s\n", name);
+            } else {
+                fprintf(stderr, "Steam achievements: unlock %s failed to send: %s\n", name, strerror(errno));
+            }
+        }
     }
     errno = saved_errno;
 }
@@ -95,7 +115,7 @@ static void hook_set_stat(void* self, const char* name, int value) {
     if (valid_id(name, &id_len)) {
         uint8_t frame[PF_STEAM_MAX_FRAME_SIZE];
         const size_t frame_len = pf_steam_encode_stat(frame, sizeof frame, name, id_len, (int32_t)value);
-        if (frame_len > 0) send_event(frame, frame_len);
+        if (frame_len > 0) (void)send_event(frame, frame_len);
     }
     errno = saved_errno;
 }

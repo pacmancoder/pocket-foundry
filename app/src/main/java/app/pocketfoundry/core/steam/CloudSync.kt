@@ -83,7 +83,7 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
                 if (cancel.asked || e is SteamOffline || e is SteamRefused) throw e
                 Log.w(TAG, "Steam achievement flush failed", e)
                 AchievementSync.Outcome(emptyList(), warning = "Couldn't unlock Steam achievements (${e.message ?: "error"}).")
-            }
+            }.also(SteamAchievementBridge::logOutcome)
         } ?: AchievementSync.Outcome(emptyList())
         onProgress("Checking Steam Cloud", null)
         val list = AppFileChangeList(call(service.getAppFileChangelist(

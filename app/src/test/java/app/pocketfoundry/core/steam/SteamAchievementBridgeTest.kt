@@ -321,6 +321,14 @@ class SteamAchievementBridgeTest {
             assertEquals(listOf("getting-on-track", "steam-all-the-way"), pending.achievements)
             assertEquals(mapOf("circuits" to 500), pending.stats)
             assertEquals(3, flushes)
+            assertEquals(
+                listOf(
+                    "Steam achievements: queued getting-on-track",
+                    "Steam achievements: skipped modded achievement modded-test",
+                    "Steam achievements: queued steam-all-the-way",
+                ),
+                logs,
+            )
         } finally {
             root.deleteRecursively()
         }

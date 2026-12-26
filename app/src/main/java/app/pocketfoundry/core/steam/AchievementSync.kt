@@ -92,6 +92,7 @@ object AchievementSync {
     ): Outcome = synchronized(flushLock) {
         val pending = AchievementQueue.read(queueFile)
         if (pending.isEmpty) return Outcome(emptyList())
+        log(false, "Flushing ${pending.achievements.size} achievement(s) and ${pending.stats.size} stat(s) to Steam")
 
         // Retry once if Steam says our stats CRC went stale between fetch and store.
         repeat(2) { attempt ->
@@ -122,6 +123,9 @@ object AchievementSync {
             for (name in plan.missingStatsFromSchema) {
                 log(true, "Stat '$name' not writable in Steam schema; removing from queue")
             }
+            if (plan.alreadyUnlocked.isNotEmpty()) {
+                log(false, "Already unlocked on Steam: ${plan.alreadyUnlocked.joinToString(", ")}")
+            }
             val dropAchievementsNow = plan.missingFromSchema + plan.alreadyUnlocked
             val dropStatsNow = pending.stats.filterKeys { it in plan.missingStatsFromSchema || it in plan.completedStats }
             if (plan.updates.isEmpty()) {
@@ -129,6 +133,11 @@ object AchievementSync {
                 return Outcome(emptyList())
             }
 
+            log(
+                false,
+                "Sending ${plan.unlocked.size} achievement unlock(s) [${plan.unlocked.joinToString(", ")}] " +
+                    "and ${plan.statUpdates.size} stat update(s) (crc=${snapshot.crcStats})",
+            )
             var response = store(snapshot.crcStats, plan.updates)
             val initialResult = response.result
             val initialStatsOutOfDate = response.statsOutOfDate
@@ -165,6 +174,11 @@ object AchievementSync {
                     AchievementQueue.remove(queueFile, removableAchievements, removableStats)
                     val confirmedIds = plan.unlocked.filter { locations[it]?.statId !in failedStats }
                     val names = confirmedIds.map { id -> locations[id]?.displayName ?: id }
+                    if (confirmedIds.isNotEmpty()) {
+                        log(false, "Steam confirmed ${confirmedIds.size} achievement unlock(s): ${names.joinToString(", ")}")
+                    } else if (!achievementsOnlyRetry && plan.statUpdates.isNotEmpty()) {
+                        log(false, "Steam confirmed ${plan.statUpdates.size} stat update(s)")
+                    }
                     val failedAchievement = plan.unlocked.any { locations[it]?.statId in failedStats }
                     val failedStat = !achievementsOnlyRetry && pending.stats.keys.any { statDefs[it]?.statId in failedStats }
                     val warning = when {

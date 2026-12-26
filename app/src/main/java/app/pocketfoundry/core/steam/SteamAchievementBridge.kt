@@ -200,7 +200,7 @@ object SteamAchievementBridge {
         when (event) {
             is Event.Unlock -> {
                 if (!AchievementQueue.enqueue(paths.achievementsQueue, event.id)) return false
-                log("Steam achievements: unlocked ${event.id}")
+                log("Steam achievements: queued ${event.id}")
                 scheduleFlush()
             }
             is Event.Stat -> {
@@ -209,6 +209,18 @@ object SteamAchievementBridge {
             }
         }
         return true
+    }
+
+    internal fun logOutcome(outcome: AchievementSync.Outcome) {
+        if (outcome.unlocked.isNotEmpty()) {
+            val message = "Steam: unlocked ${outcome.unlocked.joinToString(", ")}"
+            Log.i(TAG, message)
+            ScreenLog.add(message)
+        }
+        outcome.warning?.let { warning ->
+            Log.w(TAG, warning)
+            ScreenLog.add(warning)
+        }
     }
 
     /** Cancels queued and active live flushes without blocking the caller (safe from the UI thread). */
@@ -280,17 +292,27 @@ object SteamAchievementBridge {
      */
     private fun flushLive(context: Context, gen: Long) {
         if (!Settings(context).steamAchievements) return
-        val state = SteamState.of(context)
-        val account = state.account ?: return
         val paths = Paths(context)
-        if (AchievementQueue.read(paths.achievementsQueue).isEmpty) return
+        val pending = AchievementQueue.read(paths.achievementsQueue)
+        if (pending.isEmpty) return
+        val state = SteamState.of(context)
+        val account = state.account
+        if (account == null) {
+            if (pending.achievements.isNotEmpty()) {
+                Log.i(TAG, "Steam achievements: ${pending.achievements.size} queued, waiting for Steam sign-in")
+            }
+            return
+        }
 
         val nowMs = SystemClock.elapsedRealtime()
         val active = ActiveFlush(Cancel())
+        var skippedByBackoff = false
         val deferBeforeConnect = synchronized(lock) {
             if (generation != gen) return
-            if (refusedToken == account.token || nowMs < cooldownUntilMs) return
-            if (SteamSync.running) {
+            if (refusedToken == account.token || nowMs < cooldownUntilMs) {
+                skippedByBackoff = true
+                false
+            } else if (SteamSync.running) {
                 deferredWhileSyncing = true
                 true
             } else {
@@ -299,24 +321,21 @@ object SteamAchievementBridge {
                 false
             }
         }
+        if (skippedByBackoff) {
+            Log.i(TAG, "Steam achievements: deferring live flush (${pending.achievements.size} unlock(s), ${pending.stats.size} stat(s))")
+            return
+        }
         if (deferBeforeConnect) {
+            Log.i(TAG, "Steam achievements: deferring live flush while Steam Cloud sync is running")
             if (!SteamSync.running) resumeDeferred(context)
             return
         }
         try {
             if (active.cancel.asked || !Settings(context).steamAchievements) return
+            Log.i(TAG, "Steam achievements: flushing ${pending.achievements.size} unlock(s), ${pending.stats.size} stat(s)")
             SteamConnection(active.cancel).use { steam ->
                 steam.logOn(account, state.loginId, renew = false)
-                val outcome = AchievementSync.flushQueue(paths.achievementsQueue, steam, active.cancel)
-                if (outcome.unlocked.isNotEmpty()) {
-                    val message = "Steam: unlocked ${outcome.unlocked.joinToString(", ")}"
-                    Log.i(TAG, message)
-                    ScreenLog.add(message)
-                }
-                outcome.warning?.let { warning ->
-                    Log.w(TAG, warning)
-                    ScreenLog.add(warning)
-                }
+                logOutcome(AchievementSync.flushQueue(paths.achievementsQueue, steam, active.cancel))
             }
         } catch (e: SteamRefused) {
             if (!active.cancel.asked) {

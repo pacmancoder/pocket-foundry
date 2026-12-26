@@ -561,6 +561,7 @@ class ContractTest {
             for (bin in listOf(mockPie, mockNoPie, mockRw)) {
                 val (out, events) = runScenario(bin, so.path, expectedCount = 3)
                 assertTrue(out, !out.contains("STUB:") && !out.contains("STAT:") && out.contains("FINAL_DATA:11"))
+                assertTrue(out, out.contains("Steam achievements: unlock getting-on-track"))
                 assertEquals(bin.name, expectedEvents, events)
             }
 
@@ -592,10 +593,11 @@ class ContractTest {
                 assertEquals(expectedEvents, coEvents)
             }
 
-            // Missing socket does not block or crash.
+            // Missing socket does not block or crash and logs send failure.
             val missingSock = File(dir, "missing-socket").path
             val (missOut, _) = runScenario(mockPie, so.path, socketOverride = missingSock)
             assertTrue(missOut, !missOut.contains("STUB:") && missOut.contains("FINAL_DATA:11"))
+            assertTrue(missOut, missOut.contains("Steam achievements: unlock getting-on-track failed to send:"))
 
             // Unset, empty, or overlong socket env disables hook, leaving original stubs intact.
             for (badOverride in listOf(null, "", "/" + "a".repeat(120))) {
