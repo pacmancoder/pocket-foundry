@@ -28,6 +28,7 @@ import `in`.dragonbra.javasteam.types.AsyncJobSingle
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.file.Paths
 import java.security.DigestInputStream
@@ -221,8 +222,11 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
         try {
             if (gameData != null) {
                 for (bp in toPack) {
-                    onProgress("Packing ${bp.title}", null)
-                    val packed = packBlueprint(bp, gameData)
+                    val size = bp.file.length()
+                    onProgress("Packing ${bp.title}", if (size > 0) 0f else null)
+                    val packed = packBlueprint(bp, gameData) { moved ->
+                        if (size > 0) onProgress("Packing ${bp.title}", (moved.toFloat() / size).coerceAtMost(1f))
+                    }
                     tempUploads += packed.file
                     put += packed
                 }
@@ -244,14 +248,16 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
                         CloudFileType.ACHIEVEMENT -> CloudAchievements.backup(gameData, save.name, CloudSaves.STEAM, save.time)
                         CloudFileType.SAVE -> continue
                     }
-                    bring(save, backup) { onProgress("Keeping Steam's ${save.title.lowercase(Locale.ROOT)}", null) }
+                    onProgress("Keeping Steam's ${save.title.lowercase(Locale.ROOT)}", null)
+                    bring(save, backup) {}
                 }
             }
             val sent = upload(put, onProgress)
             val total = get.sumOf { it.first.size }.coerceAtLeast(1).toFloat()
             var done = 0L
             for ((save, target) in get) {
-                download(save, target) { moved -> onProgress("Downloading ${save.title}", (done + moved) / total) }
+                onProgress("Downloading ${save.title}", (done / total).coerceAtMost(1f))
+                download(save, target) { moved -> onProgress("Downloading ${save.title}", ((done + moved) / total).coerceAtMost(1f)) }
                 done += save.size
             }
             val achievements = achievementsQueue?.let { unlock(it, onProgress) } ?: AchievementSync.Outcome(emptyList())
@@ -283,30 +289,17 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
         }
     }
 
-    private fun packBlueprint(bp: Put, dir: File): Put {
+    private fun packBlueprint(bp: Put, dir: File, onBytes: (Long) -> Unit = {}): Put {
         dir.mkdirs()
         val temp = File.createTempFile(BP_UPLOAD, ".zstd", dir)
         try {
-            val digest = MessageDigest.getInstance("SHA-1")
-            DigestOutputStream(temp.outputStream(), digest).use { out ->
-                zstd.compress(out, bp.file.length()).use { compressed ->
-                    bp.file.inputStream().use { input ->
-                        val buffer = ByteArray(1 shl 16)
-                        while (true) {
-                            cancel.check()
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            compressed.write(buffer, 0, read)
-                        }
-                    }
-                }
-            }
+            val sha = packFile(bp.file, temp, zstd, cancel, onBytes)
             temp.setLastModified(bp.file.lastModified())
             return Put(
                 temp,
                 bp.path,
                 bp.name,
-                CloudSaves.hex(digest.digest()),
+                sha,
                 localSha = bp.localSha,
                 type = CloudFileType.BLUEPRINT,
             )
@@ -319,15 +312,17 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
     /** One batch for all of [puts]: Steam's own client closes every batch it opens, failed or not. */
     private fun upload(puts: List<Put>, onProgress: (String, Float?) -> Unit): List<Put> {
         if (puts.isEmpty()) return puts
+        val total = puts.sumOf { it.file.length() }.coerceAtLeast(1).toFloat()
+        onProgress("Uploading ${puts.first().title}", 0f)
         val batch = call(service.beginAppUploadBatch(CCloud_BeginAppUploadBatch_Request.newBuilder()
             .setAppid(FACTORIO).setMachineName(steam.deviceName).addAllFilesToUpload(puts.map { it.path })
             .setClientId(steam.instance).setAppBuildId(0).build())).body.batchId
         var ok = false
         try {
-            val total = puts.sumOf { it.file.length() }.coerceAtLeast(1).toFloat()
             var done = 0L
             for (put in puts) {
-                send(put, batch) { bytes -> onProgress("Uploading ${put.title}", (done + bytes) / total) }
+                onProgress("Uploading ${put.title}", (done / total).coerceAtMost(1f))
+                send(put, batch) { bytes -> onProgress("Uploading ${put.title}", ((done + bytes) / total).coerceAtMost(1f)) }
                 done += put.file.length()
                 val key = CloudSaves.key(put.name)
                 state.synced[key] = put.localSha
@@ -361,7 +356,7 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
             RandomAccessFile(put.file, "r").use { file ->
                 var done = 0L
                 for (block in info.blockRequests) {
-                    sendBlock(block, file)
+                    sendBlock(block, file) { bytes -> onBytes(done + bytes) }
                     done += block.blockLength
                     onBytes(done)
                 }
@@ -379,7 +374,7 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
         }
     }
 
-    private fun sendBlock(block: FileUploadBlockDetails, file: RandomAccessFile) {
+    private fun sendBlock(block: FileUploadBlockDetails, file: RandomAccessFile, onBytes: (Long) -> Unit) {
         val url = (if (block.useHttps) "https://" else "http://") + block.urlHost + block.urlPath
         val headers = block.requestHeaders.associate { it.name to it.value }
             .filterKeys { !it.equals("Content-Length", ignoreCase = true) }
@@ -390,16 +385,7 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
         val explicit = block.explicitBodyData.takeIf { it.isNotEmpty() }
         Http.send(url, method, headers, explicit?.size?.toLong() ?: block.blockLength.toLong(), cancel) { output ->
             if (explicit != null) return@send output.write(explicit)
-            file.seek(block.blockOffset)
-            val buffer = ByteArray(1 shl 16)
-            var left = block.blockLength
-            while (left > 0) {
-                cancel.check()
-                val read = file.read(buffer, 0, minOf(buffer.size, left))
-                if (read < 0) throw IOException("The file got shorter while it was sent")
-                output.write(buffer, 0, read)
-                left -= read
-            }
+            copyBlock(file, block.blockOffset, block.blockLength, output, cancel, onBytes)
         }
     }
 
@@ -497,16 +483,54 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
     }
 
     // OutputStream.nullOutputStream() is Android 13 and later.
-    private object NOWHERE : java.io.OutputStream() {
+    private object NOWHERE : OutputStream() {
         override fun write(b: Int) {}
         override fun write(b: ByteArray, off: Int, len: Int) {}
     }
 
-    private companion object {
-        const val TAG = "SteamCloud"
-        const val PART = ".steam-download"
-        const val BP_UPLOAD = ".steam-upload"
+    internal companion object {
+        private const val TAG = "SteamCloud"
+        private const val PART = ".steam-download"
+        private const val BP_UPLOAD = ".steam-upload"
         // Steam's EHTTPMethod. PUT is the one it asks for, and what anything else falls back to.
-        const val HTTP_POST = 3
+        private const val HTTP_POST = 3
+
+        internal fun packFile(source: File, target: File, zstd: ZstdCodec, cancel: Cancel, onBytes: (Long) -> Unit = {}): String {
+            val digest = MessageDigest.getInstance("SHA-1")
+            DigestOutputStream(target.outputStream(), digest).use { out ->
+                zstd.compress(out, source.length()).use { compressed ->
+                    source.inputStream().use { input ->
+                        val buffer = ByteArray(1 shl 16)
+                        var moved = 0L
+                        while (true) {
+                            cancel.check()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            compressed.write(buffer, 0, read)
+                            moved += read
+                            onBytes(moved)
+                        }
+                    }
+                }
+            }
+            return CloudSaves.hex(digest.digest())
+        }
+
+        internal fun copyBlock(file: RandomAccessFile, offset: Long, length: Int, output: OutputStream, cancel: Cancel,
+                               onBytes: (Long) -> Unit) {
+            file.seek(offset)
+            val buffer = ByteArray(1 shl 16)
+            var left = length
+            var sent = 0L
+            while (left > 0) {
+                cancel.check()
+                val read = file.read(buffer, 0, minOf(buffer.size, left))
+                if (read < 0) throw IOException("The file got shorter while it was sent")
+                output.write(buffer, 0, read)
+                left -= read
+                sent += read
+                onBytes(sent)
+            }
+        }
     }
 }

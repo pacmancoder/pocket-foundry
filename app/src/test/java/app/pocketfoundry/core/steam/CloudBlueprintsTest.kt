@@ -1,13 +1,21 @@
 package app.pocketfoundry.core.steam
 
 import app.pocketfoundry.core.steam.CloudSaves.Step
+import app.pocketfoundry.core.system.Cancel
+import app.pocketfoundry.core.system.ZstdCodec
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.nio.file.Files
+import java.security.MessageDigest
 import java.time.Instant
 import java.time.ZoneOffset
 
@@ -114,6 +122,49 @@ class CloudBlueprintsTest {
         with(SteamState(file, vault)) {
             assertEquals(emptyMap<String, String>(), synced)
             assertEquals(emptyMap<String, String>(), syncedCloud)
+        }
+    }
+
+    @Test fun `packFile reports progress per chunk and hashes the packed output`() {
+        val dir = Files.createTempDirectory("bp-pack").toFile()
+        try {
+            val payload = ByteArray(150_000) { (it * 31).toByte() }
+            val source = File(dir, "blueprint-storage-2.dat").apply { writeBytes(payload) }
+            val target = File(dir, "out.zstd")
+            var pledged: Long? = null
+            val passthrough = object : ZstdCodec {
+                override fun decompress(input: InputStream) = input
+                override fun compress(output: OutputStream, pledgedSize: Long?): OutputStream {
+                    pledged = pledgedSize
+                    return output
+                }
+            }
+            val ticks = ArrayList<Long>()
+            val sha = CloudSync.packFile(source, target, passthrough, Cancel()) { ticks += it }
+            assertEquals(payload.size.toLong(), pledged)
+            assertEquals(listOf(65_536L, 131_072L, 150_000L), ticks)
+            assertArrayEquals(payload, target.readBytes())
+            val expectedSha = CloudSaves.hex(MessageDigest.getInstance("SHA-1").digest(payload))
+            assertEquals(expectedSha, sha)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun `copyBlock streams slice bytes and reports progress per chunk`() {
+        val dir = Files.createTempDirectory("bp-block").toFile()
+        try {
+            val payload = ByteArray(200_000) { (it % 251).toByte() }
+            val file = File(dir, "upload.bin").apply { writeBytes(payload) }
+            val out = ByteArrayOutputStream()
+            val ticks = ArrayList<Long>()
+            RandomAccessFile(file, "r").use { raf ->
+                CloudSync.copyBlock(raf, offset = 10_000L, length = 150_000, output = out, cancel = Cancel()) { ticks += it }
+            }
+            assertEquals(listOf(65_536L, 131_072L, 150_000L), ticks)
+            assertArrayEquals(payload.copyOfRange(10_000, 160_000), out.toByteArray())
+        } finally {
+            dir.deleteRecursively()
         }
     }
 }
