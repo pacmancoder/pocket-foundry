@@ -19,21 +19,26 @@ Java_app_pocketfoundry_core_system_NativeZstd_decompress(JNIEnv *env, jclass cls
                                                          jbyteArray out, jint outOff, jint outLen) {
     (void) cls;
     ZSTD_DCtx *dctx = (ZSTD_DCtx *) (intptr_t) handle;
-    jbyte *inBytes = (*env)->GetByteArrayElements(env, in, NULL);
-    if (!inBytes)
-        return -1;
-    jbyte *outBytes = (*env)->GetByteArrayElements(env, out, NULL);
+    jbyte *inBytes = NULL;
+    if (inLen > 0) {
+        inBytes = (*env)->GetPrimitiveArrayCritical(env, in, NULL);
+        if (!inBytes)
+            return -1;
+    }
+    jbyte *outBytes = (*env)->GetPrimitiveArrayCritical(env, out, NULL);
     if (!outBytes) {
-        (*env)->ReleaseByteArrayElements(env, in, inBytes, JNI_ABORT);
+        if (inBytes)
+            (*env)->ReleasePrimitiveArrayCritical(env, in, inBytes, JNI_ABORT);
         return -1;
     }
 
-    ZSTD_inBuffer input = { inBytes + inOff, (size_t) inLen, 0 };
+    ZSTD_inBuffer input = { inBytes ? inBytes + inOff : NULL, (size_t) inLen, 0 };
     ZSTD_outBuffer output = { outBytes + outOff, (size_t) outLen, 0 };
     size_t ret = ZSTD_decompressStream(dctx, &output, &input);
 
-    (*env)->ReleaseByteArrayElements(env, out, outBytes, 0);
-    (*env)->ReleaseByteArrayElements(env, in, inBytes, JNI_ABORT);
+    (*env)->ReleasePrimitiveArrayCritical(env, out, outBytes, output.pos > 0 ? 0 : JNI_ABORT);
+    if (inBytes)
+        (*env)->ReleasePrimitiveArrayCritical(env, in, inBytes, JNI_ABORT);
 
     if (ZSTD_isError(ret))
         return -(jlong) (ZSTD_getErrorCode(ret) + 1);
@@ -74,21 +79,26 @@ Java_app_pocketfoundry_core_system_NativeZstd_compress(JNIEnv *env, jclass cls, 
                                                        jboolean endStream) {
     (void) cls;
     ZSTD_CCtx *cctx = (ZSTD_CCtx *) (intptr_t) handle;
-    jbyte *inBytes = (*env)->GetByteArrayElements(env, in, NULL);
-    if (!inBytes)
-        return -1;
-    jbyte *outBytes = (*env)->GetByteArrayElements(env, out, NULL);
+    jbyte *inBytes = NULL;
+    if (inLen > 0) {
+        inBytes = (*env)->GetPrimitiveArrayCritical(env, in, NULL);
+        if (!inBytes)
+            return -1;
+    }
+    jbyte *outBytes = (*env)->GetPrimitiveArrayCritical(env, out, NULL);
     if (!outBytes) {
-        (*env)->ReleaseByteArrayElements(env, in, inBytes, JNI_ABORT);
+        if (inBytes)
+            (*env)->ReleasePrimitiveArrayCritical(env, in, inBytes, JNI_ABORT);
         return -1;
     }
 
-    ZSTD_inBuffer input = { inBytes + inOff, (size_t) inLen, 0 };
+    ZSTD_inBuffer input = { inBytes ? inBytes + inOff : NULL, (size_t) inLen, 0 };
     ZSTD_outBuffer output = { outBytes + outOff, (size_t) outLen, 0 };
     size_t ret = ZSTD_compressStream2(cctx, &output, &input, endStream ? ZSTD_e_end : ZSTD_e_continue);
 
-    (*env)->ReleaseByteArrayElements(env, out, outBytes, 0);
-    (*env)->ReleaseByteArrayElements(env, in, inBytes, JNI_ABORT);
+    (*env)->ReleasePrimitiveArrayCritical(env, out, outBytes, output.pos > 0 ? 0 : JNI_ABORT);
+    if (inBytes)
+        (*env)->ReleasePrimitiveArrayCritical(env, in, inBytes, JNI_ABORT);
 
     if (ZSTD_isError(ret))
         return -(jlong) (ZSTD_getErrorCode(ret) + 1);

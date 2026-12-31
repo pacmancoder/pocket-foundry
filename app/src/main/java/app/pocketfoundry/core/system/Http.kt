@@ -37,13 +37,14 @@ object Http {
             doOutput = true
             setFixedLengthStreamingMode(length)
         }
-        cancel?.onAsk { connection.disconnect() }
+        val clear = cancel?.onAsk { connection.disconnect() }
         try {
             cancel?.check()
             connection.outputStream.use(write)
             val code = connection.responseCode
             if (code !in 200..299) throw Status(URL(url).host, code)
         } finally {
+            clear?.invoke()
             connection.disconnect()
         }
     }
@@ -51,7 +52,7 @@ object Http {
     /** Where [url] sends the request on to, or null if it answers itself. */
     fun redirect(url: String, headers: Map<String, String> = emptyMap(), cancel: Cancel? = null): String? {
         val connection = open(url, TIMEOUT_MS, headers).apply { instanceFollowRedirects = false }
-        cancel?.onAsk { connection.disconnect() }
+        val clear = cancel?.onAsk { connection.disconnect() }
         try {
             cancel?.check()
             val code = connection.responseCode
@@ -59,6 +60,7 @@ object Http {
             if (code !in 200..299) throw Status(URL(url).host, code)
             return null
         } finally {
+            clear?.invoke()
             connection.disconnect()
         }
     }
@@ -67,7 +69,7 @@ object Http {
     fun stream(url: String, from: Long, headers: Map<String, String> = emptyMap(),
                cancel: Cancel? = null): Pair<InputStream, Long> {
         val connection = open(url, TIMEOUT_MS, headers + if (from > 0) mapOf("Range" to "bytes=$from-") else emptyMap())
-        cancel?.onAsk { connection.disconnect() }
+        val clear = cancel?.onAsk { connection.disconnect() }
         try {
             cancel?.check()
             val code = connection.responseCode
@@ -80,9 +82,13 @@ object Http {
             // A close would read on to keep the connection for another request. Android's disconnect closes the socket,
             // which also ends a read waiting on another thread; the JDK's waits for that read.
             return object : FilterInputStream(connection.inputStream) {
-                override fun close() = connection.disconnect()
+                override fun close() {
+                    clear?.invoke()
+                    connection.disconnect()
+                }
             } to size
-        } catch (e: IOException) {
+        } catch (e: Throwable) {
+            clear?.invoke()
             connection.disconnect()
             throw e
         }

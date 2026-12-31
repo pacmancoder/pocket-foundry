@@ -28,13 +28,20 @@ object SteamSync {
         data object SignedOut : Status
         data object SignInAgain : Status
         data object NotChecked : Status
-        class Working(val text: String, val done: Float?) : Status
+        class Working(
+            val text: String,
+            val done: Float?,
+            val detailText: String? = null,
+            val detailDone: Float? = null,
+        ) : Status
         class Synced(val result: CloudSync.Result) : Status
         class Choose(val result: CloudSync.Result) : Status
         class Heavy(val bytes: Long) : Status
         data object Offline : Status
         class Failed(val message: String) : Status
     }
+
+    private data class Told(val text: String, val percent: Int?, val detailText: String?, val detailPercent: Int?)
 
     private class Trip {
         val cancel = Cancel()
@@ -97,7 +104,7 @@ object SteamSync {
         val now = Trip().also { trip = it }
         val limit = if (anySize || !metered(app)) null else MOBILE_DATA_BYTES
         status = Status.Working("Connecting to Steam", null)
-        var told: Pair<String, Int?>? = null
+        var told: Told? = null
         background("steam-sync", {
             try {
                 SteamAchievementBridge.stopWithin(STOPPING_MS)
@@ -113,11 +120,23 @@ object SteamSync {
                         cancel = now.cancel,
                         gameData = paths.gameData,
                         achievementsQueue = queue,
-                    ).run(picks, limit) { text, done ->
-                        val percent = done?.let { (it * 100).toInt() }
-                        if (text to percent != told) {
-                            told = text to percent
-                            mainHandler.post { if (trip === now) status = Status.Working(text, done) }
+                    ).run(picks, limit) { progress ->
+                        val next = Told(
+                            progress.text,
+                            progress.done?.let { (it * 100).toInt() },
+                            progress.detailText,
+                            progress.detailDone?.let { (it * 100).toInt() },
+                        )
+                        if (next != told) {
+                            told = next
+                            mainHandler.post {
+                                if (trip === now) status = Status.Working(
+                                    progress.text,
+                                    progress.done,
+                                    progress.detailText,
+                                    progress.detailDone,
+                                )
+                            }
                         }
                     }.also {
                         state.lastSync = System.currentTimeMillis()
