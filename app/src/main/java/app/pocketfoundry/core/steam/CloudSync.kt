@@ -411,11 +411,13 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
             }
             ok = true
         } finally {
-            runCatching {
-                call(service.completeAppUploadBatchBlocking(CCloud_CompleteAppUploadBatch_Request.newBuilder()
-                    .setAppid(FACTORIO).setBatchId(batch).setBatchEresult((if (ok) EResult.OK else EResult.Fail).code())
-                    .build()))
-            }.onFailure { Log.w(TAG, "Steam Cloud batch left open", it) }
+            if (ok || shouldCleanUp(cancel, steam.closed.isDone)) {
+                runCatching {
+                    call(service.completeAppUploadBatchBlocking(CCloud_CompleteAppUploadBatch_Request.newBuilder()
+                        .setAppid(FACTORIO).setBatchId(batch).setBatchEresult((if (ok) EResult.OK else EResult.Fail).code())
+                        .build()), if (ok) RPC_TIMEOUT_SECONDS else CLEANUP_TIMEOUT_SECONDS)
+                }.onFailure { Log.w(TAG, "Steam Cloud batch left open", it) }
+            }
         }
         return puts
     }
@@ -443,13 +445,15 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
             }
             sent = true
         } finally {
-            val committed = runCatching {
-                call(service.clientCommitFileUpload(CCloud_ClientCommitFileUpload_Request.newBuilder()
-                    .setTransferSucceeded(sent).setAppid(FACTORIO).setFileSha(ByteString.copyFrom(sha))
-                    .setFilename(put.path).build())).body.fileCommitted
-            }
-            if (sent && committed.getOrNull() != true) {
-                throw IOException("Steam didn't keep ${put.name}", committed.exceptionOrNull())
+            if (sent || shouldCleanUp(cancel, steam.closed.isDone)) {
+                val committed = runCatching {
+                    call(service.clientCommitFileUpload(CCloud_ClientCommitFileUpload_Request.newBuilder()
+                        .setTransferSucceeded(sent).setAppid(FACTORIO).setFileSha(ByteString.copyFrom(sha))
+                        .setFilename(put.path).build()), if (sent) RPC_TIMEOUT_SECONDS else CLEANUP_TIMEOUT_SECONDS).body.fileCommitted
+                }
+                if (sent && committed.getOrNull() != true) {
+                    throw IOException("Steam didn't keep ${put.name}", committed.exceptionOrNull())
+                }
             }
         }
     }
@@ -541,12 +545,16 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
             }
         }
         target to CloudSaves.hex(digest.digest())
+    } catch (e: Cancel.Cancelled) {
+        throw e
     } catch (e: IOException) {
         throw IOException("Couldn't unpack $title from Steam Cloud: ${e.message}", e)
     }
 
-    private fun <R : ServiceMethodResponse<*>> call(job: AsyncJobSingle<R>): R {
-        val response = await(job.toFuture())
+    private fun <R : ServiceMethodResponse<*>> call(job: AsyncJobSingle<R>, seconds: Long = RPC_TIMEOUT_SECONDS): R {
+        cancel.check()
+        if (steam.closed.isDone) throw SteamOffline("Steam closed the connection")
+        val response = await(job.toFuture(), seconds)
         if (response.result != EResult.OK) throw IOException("Steam Cloud said ${response.result}")
         return response
     }
@@ -572,6 +580,11 @@ class CloudSync(private val steam: SteamConnection, private val state: SteamStat
         private const val BP_UPLOAD = ".steam-upload"
         // Steam's EHTTPMethod. PUT is the one it asks for, and what anything else falls back to.
         private const val HTTP_POST = 3
+        private const val RPC_TIMEOUT_SECONDS = 30L
+        private const val CLEANUP_TIMEOUT_SECONDS = 5L
+
+        internal fun shouldCleanUp(cancel: Cancel, connectionClosed: Boolean): Boolean =
+            !cancel.asked && !connectionClosed
 
         internal fun transferProgress(
             verb: String,

@@ -212,4 +212,58 @@ class CloudBlueprintsTest {
         assertEquals("Downloading base", multi.detailText)
         assertEquals(0.25f, multi.detailDone!!, 0.001f)
     }
+
+    @Test fun `Cancel runs all registered onAsk hooks and honors unsubscribe`() {
+        val cancel = Cancel()
+        val fired = ArrayList<String>()
+        cancel.onAsk { fired += "steam" }
+        val clearHttp = cancel.onAsk { fired += "http-finished" }
+        clearHttp()
+        cancel.onAsk { fired += "http-active" }
+        cancel.ask()
+        assertEquals(listOf("steam", "http-active"), fired)
+    }
+
+    @Test fun `upload failure cleanup skips Steam RPCs once cancelled or disconnected`() {
+        val live = Cancel()
+        assertTrue(CloudSync.shouldCleanUp(live, connectionClosed = false))
+        assertFalse(CloudSync.shouldCleanUp(live, connectionClosed = true))
+        live.ask()
+        assertFalse(CloudSync.shouldCleanUp(live, connectionClosed = false))
+    }
+
+    @Test fun `packFile and copyBlock stop cleanly on cancel`() {
+        val dir = Files.createTempDirectory("bp-cancel").toFile()
+        try {
+            val payload = ByteArray(150_000) { it.toByte() }
+            val source = File(dir, "blueprint-storage-2.dat").apply { writeBytes(payload) }
+            val target = File(dir, "out.zstd")
+            val passthrough = object : ZstdCodec {
+                override fun decompress(input: InputStream) = input
+                override fun compress(output: OutputStream, pledgedSize: Long?) = output
+            }
+
+            val packCancel = Cancel()
+            var packCancelled = false
+            try {
+                CloudSync.packFile(source, target, passthrough, packCancel) { packCancel.ask() }
+            } catch (_: Cancel.Cancelled) {
+                packCancelled = true
+            }
+            assertTrue(packCancelled)
+
+            val blockCancel = Cancel()
+            var blockCancelled = false
+            RandomAccessFile(source, "r").use { raf ->
+                try {
+                    CloudSync.copyBlock(raf, 0L, payload.size, ByteArrayOutputStream(), blockCancel) { blockCancel.ask() }
+                } catch (_: Cancel.Cancelled) {
+                    blockCancelled = true
+                }
+            }
+            assertTrue(blockCancelled)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }
