@@ -90,6 +90,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
     }
     private val codeBox = boxed(code)
     private val progress = Progress(launcher)
+    private val detailProgress = Progress(launcher)
     private val headline = label(launcher, "", 17f, Factorio.TEXT, 600)
     private val note = label(launcher, "", 14f, Factorio.MUTED)
     private val warning = label(launcher, "", 14f, Factorio.ERROR)
@@ -128,6 +129,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
             add(form)
             add(codeBox)
             add(progress.view)
+            add(detailProgress.view)
             add(headline)
             add(note)
             add(warning)
@@ -137,7 +139,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
     }
 
     private fun only(vararg views: View) {
-        for (view in listOf(lead, form, codeBox, progress.view, headline, note, warning, accountBar, signIn, syncNow, syncAnyway, choose)) {
+        for (view in listOf(lead, form, codeBox, progress.view, detailProgress.view, headline, note, warning, accountBar, signIn, syncNow, syncAnyway, choose)) {
             view.shown = view in views
         }
     }
@@ -239,7 +241,13 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
         signOut.isEnabled = true
         when (val status = SteamSync.status) {
             is Status.Working -> {
-                only(accountBar, progress.view)
+                if (status.detailText != null) {
+                    only(accountBar, progress.view, detailProgress.view)
+                    if (status.detailDone == null) detailProgress.busy(status.detailText)
+                    else detailProgress.show(status.detailText, status.detailDone)
+                } else {
+                    only(accountBar, progress.view)
+                }
                 if (status.done == null) progress.busy(status.text) else progress.show(status.text, status.done)
             }
             is Status.Synced -> {

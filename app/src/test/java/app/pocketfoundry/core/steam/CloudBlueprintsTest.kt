@@ -167,4 +167,49 @@ class CloudBlueprintsTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test fun `hashFile reports progress per chunk and stops on cancel`() {
+        val dir = Files.createTempDirectory("bp-hash").toFile()
+        try {
+            val payload = ByteArray(150_000) { (it * 17).toByte() }
+            val file = File(dir, "base.zip").apply { writeBytes(payload) }
+            val ticks = ArrayList<Long>()
+            val sha = CloudSync.hashFile(file, Cancel()) { ticks += it }
+            assertEquals(listOf(65_536L, 131_072L, 150_000L), ticks)
+            assertEquals(CloudSaves.hex(MessageDigest.getInstance("SHA-1").digest(payload)), sha)
+
+            val cancel = Cancel()
+            var cancelled = false
+            try {
+                CloudSync.hashFile(file, cancel) { cancel.ask() }
+            } catch (_: Cancel.Cancelled) {
+                cancelled = true
+            }
+            assertTrue(cancelled)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun `transferProgress uses one bar for a single file and two bars for multiple files`() {
+        val single = CloudSync.transferProgress(
+            verb = "Uploading", fileIndex = 1, totalFiles = 1,
+            overallDone = 0L, overallTotal = 100L,
+            action = "Uploading", title = "Blueprints", fileDone = 40L, fileTotal = 100L,
+        )
+        assertEquals("Uploading Blueprints", single.text)
+        assertEquals(0.4f, single.done!!, 0.001f)
+        assertNull(single.detailText)
+        assertNull(single.detailDone)
+
+        val multi = CloudSync.transferProgress(
+            verb = "Syncing", fileIndex = 2, totalFiles = 3,
+            overallDone = 100L, overallTotal = 400L,
+            action = "Downloading", title = "base", fileDone = 50L, fileTotal = 200L,
+        )
+        assertEquals("Syncing 2 of 3", multi.text)
+        assertEquals(0.375f, multi.done!!, 0.001f)
+        assertEquals("Downloading base", multi.detailText)
+        assertEquals(0.25f, multi.detailDone!!, 0.001f)
+    }
 }
