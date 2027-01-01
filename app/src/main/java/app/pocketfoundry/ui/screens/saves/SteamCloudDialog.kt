@@ -20,6 +20,7 @@ import app.pocketfoundry.core.steam.SteamAchievementBridge
 import app.pocketfoundry.core.steam.SteamConnection
 import app.pocketfoundry.core.steam.SteamGuard
 import app.pocketfoundry.core.steam.SteamRefused
+import app.pocketfoundry.core.steam.SteamService
 import app.pocketfoundry.core.steam.SteamState
 import app.pocketfoundry.core.steam.SteamSync
 import app.pocketfoundry.core.steam.SteamSync.Status
@@ -101,12 +102,14 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
         add(signOut, height = SMALL_HEIGHT)
     }
     private val signIn = button(launcher, "Sign in", Tone.GREEN, Arrow.RIGHT) { signIn() }
-    private val syncNow = button(launcher, "Sync now", Tone.GREEN) { SteamSync.sync(launcher, anySize = true) }
-    private val syncAnyway = button(launcher, "Sync anyway", Tone.GREEN) { SteamSync.sync(launcher, anySize = true) }
+    private val syncNow = button(launcher, "Sync now", Tone.GREEN) { startSync(anySize = true) }
+    private val syncAnyway = button(launcher, "Sync anyway", Tone.GREEN) { startSync(anySize = true) }
+    private val cancelSync = button(launcher, "Cancel") { SteamSync.cancel() }
     private val choose = button(launcher, "Choose", Tone.GREEN, Arrow.RIGHT) {
         (SteamSync.status as? Status.Choose)?.let { chooseNext(conflicts(it.result), emptyMap()) }
     }
-    private val statusChanged: () -> Unit = { showStatus() }
+    private val statusChanged: () -> Unit = { if (open) showStatus() }
+    private var open = false
     private var signingIn = false
 
     @Volatile private var connection: SteamConnection? = null
@@ -119,11 +122,11 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
     }
 
     fun show() {
+        open = true
+        launcher.onSteamDialogShown(this)
         SteamSync.addListener(statusChanged)
-        host.show("Steam Cloud", 520, "Close", signIn, syncNow, syncAnyway, choose, titleEnd = accountBar, onDismiss = {
-            SteamSync.removeListener(statusChanged)
-            stop()
-        }) {
+        host.show("Steam Cloud", 520, "Close", signIn, syncNow, syncAnyway, choose, cancelSync,
+                  titleEnd = accountBar, outsideCloses = false, onDismiss = ::detach) {
             add(lead)
             add(form)
             add(codeBox)
@@ -133,11 +136,26 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
             add(warning)
         }
         showStatus()
-        SteamSync.keepSynced(launcher)
+        if (state.account != null) {
+            if (!launcher.askForNotifications { if (open) SteamSync.keepSynced(launcher) }) {
+                SteamSync.keepSynced(launcher)
+            }
+        } else {
+            SteamSync.keepSynced(launcher)
+        }
+    }
+
+    fun onActivityDestroyed() {
+        if (open) detach()
+    }
+
+    private fun startSync(picks: Map<String, CloudSync.Pick> = emptyMap(), anySize: Boolean = false) {
+        if (launcher.askForNotifications { if (open) SteamSync.sync(launcher, picks, anySize) }) return
+        SteamSync.sync(launcher, picks, anySize)
     }
 
     private fun only(vararg views: View) {
-        for (view in listOf(lead, form, codeBox, progress.view, headline, note, warning, accountBar, signIn, syncNow, syncAnyway, choose)) {
+        for (view in listOf(lead, form, codeBox, progress.view, headline, note, warning, accountBar, signIn, syncNow, syncAnyway, choose, cancelSync)) {
             view.shown = view in views
         }
     }
@@ -190,7 +208,9 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
                 state.signIn(signedIn, newGuard) { AchievementQueue.clear(queueFile) }
                 password.setText("")
                 signingIn = false
-                SteamSync.signedIn(launcher)
+                if (!launcher.askForNotifications { if (open) SteamSync.signedIn(launcher) }) {
+                    SteamSync.signedIn(launcher)
+                }
             }.onFailure {
                 Log.w(TAG, "Steam sign-in", it)
                 showSignIn(when ((it as? SteamRefused)?.result?.name) {
@@ -208,6 +228,10 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
         override fun code(email: String?, wrong: Boolean): CompletableFuture<String> {
             val asked = CompletableFuture<String>()
             mainHandler.post {
+                if (!open) {
+                    asked.cancel(true)
+                    return@post
+                }
                 codeAsked = asked
                 only(lead, codeBox, signIn)
                 lead.text = if (email == null) "Type the code from the Steam app." else "Type the code Steam emailed to $email."
@@ -223,6 +247,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
 
         override fun approveInApp() {
             mainHandler.post {
+                if (!open) return@post
                 only(progress.view)
                 progress.busy("Approve the sign-in in the Steam app")
             }
@@ -230,7 +255,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
     }
 
     private fun showStatus() {
-        if (signingIn) return
+        if (!open || signingIn) return
         val account = state.account
         if (account == null) {
             return showSignIn(if (SteamSync.status == Status.SignInAgain) "Steam signed this phone out. Sign in again." else null)
@@ -239,7 +264,15 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
         signOut.isEnabled = true
         when (val status = SteamSync.status) {
             is Status.Working -> {
-                only(accountBar, progress.view)
+                val stopping = SteamSync.cancelling
+                cancelSync.isEnabled = !stopping
+                cancelSync.text = if (stopping) "Cancelling…" else "Cancel"
+                if (stopping) {
+                    only(accountBar, progress.view, cancelSync)
+                } else {
+                    only(accountBar, progress.view, note, cancelSync)
+                    note("Keeps syncing in the background if you close this or switch apps.")
+                }
                 if (status.done == null) progress.busy(status.text) else progress.show(status.text, status.done)
             }
             is Status.Synced -> {
@@ -288,7 +321,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
     private fun chooseNext(left: List<CloudSync.Conflict>, picks: Map<String, CloudSync.Pick>) {
         val next = left.firstOrNull()
         if (next == null) {
-            if (picks.isNotEmpty()) SteamSync.sync(launcher, picks, anySize = true)
+            if (picks.isNotEmpty()) startSync(picks, anySize = true)
             return
         }
         pick(next) { chooseNext(left.drop(1), if (it == CloudSync.Pick.LATER) picks else picks + (CloudSaves.key(next.save.name) to it)) }
@@ -316,7 +349,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
                 running.set(null)
             }
         }) { result ->
-            if (cancel.asked || !host.isOpen) return@background
+            if (cancel.asked || !open) return@background
             this.cancel = null
             onDone(result)
         }
@@ -332,7 +365,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
                 host.close()
             }
         val ask = if (save.isGameFile) "Which ${save.title.lowercase(Locale.ROOT)} to keep?" else "Which ${save.title} to keep?"
-        host.show(ask, 560, "Later", onDismiss = { mainHandler.post { onPicked(picked) } }) {
+        host.show(ask, 560, "Later", outsideCloses = false, onDismiss = { mainHandler.post { onPicked(picked) } }) {
             save.type.backups?.let { backups ->
                 message("The one you pick replaces the other.",
                         "The other is kept in Files, in $backups.")
@@ -367,12 +400,11 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
         progress.busy("Signing out")
         val queueFile = Paths(launcher).achievementsQueue
         trip({ dialogCancel ->
-            SteamSync.finishWithin(0)
-            SteamAchievementBridge.stopWithin(STOPPING_MS)
+            SteamService.stopAll(STOPPING_MS)
             // Clear local credentials before revoking so closing the dialog mid-revoke can't restart keepSynced().
             AchievementQueue.clear(queueFile)
             state.signOut()
-            mainHandler.post { SteamSync.signedOut() }
+            mainHandler.post { SteamSync.signedOut(launcher) }
             // Run revocation on a detached daemon thread so closing the dialog releases `running` immediately for a
             // fresh sign-in without aborting server-side revocation.
             val revokeOutcome = CompletableFuture<Throwable?>()
@@ -397,7 +429,7 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
             if (err != null) throw err
         }) { result ->
             name.setText("")
-            SteamSync.signedOut()
+            SteamSync.signedOut(launcher)
             showSignIn()
             val revoked = result.isSuccess || (result.exceptionOrNull() as? SteamRefused)?.again == true
             if (revoked) note("Signed out.")
@@ -409,12 +441,24 @@ class SteamCloudDialog(private val launcher: LauncherActivity) {
         }
     }
 
+    private fun detach() {
+        open = false
+        SteamSync.removeListener(statusChanged)
+        launcher.onSteamDialogClosed(this)
+        stop()
+    }
+
     private fun stop() {
         codeAsked?.cancel(true)
         codeAsked = null
-        cancel?.ask()
-        cancel = null
-        connection?.close()
+        val activeCancel = cancel.also { cancel = null }
+        val activeConnection = connection.also { connection = null }
+        if (activeCancel != null || activeConnection != null) {
+            background("steam-auth-cancel", {
+                runCatching { activeConnection?.close() }
+                activeCancel?.ask()
+            }) {}
+        }
     }
 
     private fun field(hint: String, size: Float = 16f) = textField(launcher, hint, size).apply {

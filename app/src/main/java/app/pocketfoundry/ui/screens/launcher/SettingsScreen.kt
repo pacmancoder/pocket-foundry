@@ -16,8 +16,7 @@ import app.pocketfoundry.core.game.Session
 import app.pocketfoundry.core.logs.GameResults
 import app.pocketfoundry.core.logs.Reports
 import app.pocketfoundry.core.saves.GameFilesProvider
-import app.pocketfoundry.core.steam.SteamAchievementBridge
-import app.pocketfoundry.core.steam.SteamPresence
+import app.pocketfoundry.core.steam.SteamService
 import app.pocketfoundry.core.steam.SteamState
 import app.pocketfoundry.core.system.GITHUB
 import app.pocketfoundry.core.system.Paths
@@ -84,7 +83,7 @@ class SettingsScreen(private val launcher: LauncherActivity) {
     private val steamStatus = checkBox(launcher, settings.showPlayingOnSteam) { on ->
         if (SteamState.loaded?.account == null || on == settings.showPlayingOnSteam) return@checkBox
         settings.showPlayingOnSteam = on
-        SteamPresence.onSettingChanged(launcher, on)
+        SteamService.onPresenceSettingChanged(launcher, on)
     }
     private val resolution = Dropdown(launcher, resolutionNames()) {
         x11.resolutionScale = x11.resolutionScales[it]
@@ -106,7 +105,7 @@ class SettingsScreen(private val launcher: LauncherActivity) {
     }
     private val steamAchievements = checkBox(launcher, settings.steamAchievements) {
         settings.steamAchievements = it
-        if (!it) SteamAchievementBridge.cancelPending()
+        SteamService.onAchievementsSettingChanged(it)
     }
     private var idle = true
     private val border = Dropdown(launcher, BORDERS.map { it.second }) {

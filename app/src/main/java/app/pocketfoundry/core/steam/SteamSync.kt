@@ -22,6 +22,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
+import kotlin.concurrent.thread
 
 object SteamSync {
     sealed interface Status {
@@ -38,12 +39,14 @@ object SteamSync {
 
     private class Trip {
         val cancel = Cancel()
+        val cancelling = AtomicBoolean()
         val finished = CountDownLatch(1)
         @Volatile var connection: SteamConnection? = null
 
         fun stop() {
-            cancel.ask()
+            cancelling.set(true)
             connection?.close()
+            cancel.ask()
         }
     }
 
@@ -61,6 +64,7 @@ object SteamSync {
         }
 
     val running get() = trip != null
+    val cancelling get() = trip?.cancelling?.get() == true
 
     fun addListener(listener: () -> Unit) = listeners.add(listener)
     fun removeListener(listener: () -> Unit) = listeners.remove(listener)
@@ -97,6 +101,8 @@ object SteamSync {
         val now = Trip().also { trip = it }
         val limit = if (anySize || !metered(app)) null else MOBILE_DATA_BYTES
         status = Status.Working("Connecting to Steam", null)
+        SteamService.cancelDoneNotification(app)
+        SteamService.keepAlive(context)
         var told: Pair<String, Int?>? = null
         background("steam-sync", {
             try {
@@ -117,7 +123,7 @@ object SteamSync {
                         val percent = done?.let { (it * 100).toInt() }
                         if (text to percent != told) {
                             told = text to percent
-                            mainHandler.post { if (trip === now) status = Status.Working(text, done) }
+                            mainHandler.post { if (trip === now && !now.cancelling.get()) status = Status.Working(text, done) }
                         }
                     }.also {
                         state.lastSync = System.currentTimeMillis()
@@ -131,18 +137,32 @@ object SteamSync {
             trip = null
             checkedAt = SystemClock.elapsedRealtime()
             checkedSaves = savesNow(app)
-            result.exceptionOrNull()?.takeUnless { now.cancel.asked }?.let { Log.w(TAG, "Steam Cloud sync", it) }
-            val ended = if (now.cancel.asked) Status.NotChecked else result.fold(::ended, ::ended)
+            val cancelled = now.cancel.asked || now.cancelling.get()
+            result.exceptionOrNull()?.takeUnless { cancelled }?.let { Log.w(TAG, "Steam Cloud sync", it) }
+            val ended = if (cancelled) Status.NotChecked else result.fold(::ended, ::ended)
             val wasSignedIn = state.account != null
             if (ended == Status.SignInAgain && wasSignedIn) {
                 state.account = null
                 state.save()
             }
             if (wasSignedIn && ended == Status.Offline) tellWhenOnline(app)
-            status = if (!wasSignedIn) Status.SignedOut else ended
-            if (!now.cancel.asked && state.account != null && ended != Status.SignInAgain && ended != Status.Offline) {
+            val nextStatus = if (!wasSignedIn) Status.SignedOut else ended
+            status = nextStatus
+            if (!cancelled && wasSignedIn && !SteamService.appVisible) {
+                SteamService.notifyFinished(app, nextStatus)
+            }
+            if (!cancelled && state.account != null && ended != Status.SignInAgain && ended != Status.Offline) {
                 SteamAchievementBridge.resumeDeferred(app)
             }
+        }
+    }
+
+    /** Cancels an active sync without blocking the caller (safe from the main thread). */
+    fun cancel() {
+        val now = trip ?: return
+        if (now.cancelling.compareAndSet(false, true)) {
+            status = Status.Working("Cancelling…", null)
+            thread(name = "pocketfoundry-steam-cancel", isDaemon = true) { now.stop() }
         }
     }
 
@@ -152,8 +172,9 @@ object SteamSync {
         sync(context)
     }
 
-    fun signedOut() {
+    fun signedOut(context: Context? = null) {
         SteamAchievementBridge.cancelPending()
+        context?.let(SteamService::cancelDoneNotification)
         checkedAt = null
         status = Status.SignedOut
     }

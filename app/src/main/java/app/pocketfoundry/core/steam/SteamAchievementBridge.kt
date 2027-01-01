@@ -14,6 +14,7 @@ import java.io.EOFException
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
@@ -46,6 +47,7 @@ object SteamAchievementBridge {
     // Lock order: ingestLock -> lock (never reversed).
     private val ingestLock = Any()
     private val lock = Any()
+    private val busyListeners = CopyOnWriteArrayList<() -> Unit>()
     private val flushExecutor = ScheduledThreadPoolExecutor(1) { r ->
         Thread(r, FLUSH_THREAD_NAME).apply { isDaemon = true }
     }.apply {
@@ -59,6 +61,13 @@ object SteamAchievementBridge {
     private var deferredWhileSyncing = false
     private var refusedToken: String? = null
     private var cooldownUntilMs = 0L
+
+    /** True while a live achievement flush is scheduled or actively talking to Steam. */
+    val busy: Boolean get() = synchronized(lock) { scheduled != null || activeFlush != null }
+
+    fun addBusyListener(listener: () -> Unit) = busyListeners.add(listener)
+    fun removeBusyListener(listener: () -> Unit) = busyListeners.remove(listener)
+    private fun tellBusyListeners() = busyListeners.forEach { it() }
 
     fun environment(context: Context, paths: Paths): Map<String, String> =
         environment(paths, Settings(context).steamAchievements)
@@ -159,6 +168,7 @@ object SteamAchievementBridge {
     /** Cancels queued and active live flushes without blocking the caller (safe from the UI thread). */
     fun cancelPending() {
         val toCancel = synchronized(lock) { cancelLocked()?.cancel }
+        tellBusyListeners()
         // Cancel::ask runs SteamConnection.close(); keep network teardown off the UI thread.
         if (toCancel != null) {
             thread(name = "pocketfoundry-ach-cancel", isDaemon = true) { toCancel.ask() }
@@ -173,6 +183,7 @@ object SteamAchievementBridge {
         val active = synchronized(ingestLock) {
             synchronized(lock) { cancelLocked() }
         }
+        tellBusyListeners()
         if (active != null) {
             active.cancel.ask()
             try {
@@ -207,27 +218,36 @@ object SteamAchievementBridge {
         }
     }
 
-    internal fun scheduleWith(task: (Long) -> Unit, delayMs: Long = DEBOUNCE_MS): Long = synchronized(lock) {
-        scheduleLocked(task, delayMs)
+    internal fun scheduleWith(task: (Long) -> Unit, delayMs: Long = DEBOUNCE_MS): Long {
+        val gen = synchronized(lock) { scheduleLocked(task, delayMs) }
+        tellBusyListeners()
+        return gen
     }
 
-    internal fun scheduleIfCurrent(expectedGen: Long, task: (Long) -> Unit, delayMs: Long = DEBOUNCE_MS): Long? =
-        synchronized(lock) {
+    internal fun scheduleIfCurrent(expectedGen: Long, task: (Long) -> Unit, delayMs: Long = DEBOUNCE_MS): Long? {
+        val gen = synchronized(lock) {
             if (generation != expectedGen) null else scheduleLocked(task, delayMs)
         }
+        if (gen != null) tellBusyListeners()
+        return gen
+    }
 
     private fun scheduleLocked(task: (Long) -> Unit, delayMs: Long): Long {
         val gen = ++generation
         scheduled?.cancel(false)
         scheduled = flushExecutor.schedule({
-            synchronized(lock) {
-                if (generation != gen) return@schedule
+            val run = synchronized(lock) {
+                if (generation != gen) return@synchronized false
                 scheduled = null
+                true
             }
+            if (!run) return@schedule
             try {
                 task(gen)
             } catch (e: Exception) {
                 Log.w(TAG, "Steam achievement flush task failed", e)
+            } finally {
+                tellBusyListeners()
             }
         }, delayMs, TimeUnit.MILLISECONDS)
         return gen
@@ -243,6 +263,7 @@ object SteamAchievementBridge {
 
     private fun scheduleFlush(app: Context, delayMs: Long = DEBOUNCE_MS) {
         scheduleWith({ gen -> flushLive(app, gen) }, delayMs)
+        SteamService.keepAlive(app)
     }
 
     /**
@@ -379,6 +400,7 @@ object SteamAchievementBridge {
                 if (activeFlush === active) activeFlush = null
             }
             active.finished.countDown()
+            tellBusyListeners()
         }
     }
 }

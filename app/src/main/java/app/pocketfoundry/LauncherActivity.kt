@@ -16,6 +16,7 @@ import android.widget.FrameLayout
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult
+import androidx.lifecycle.Lifecycle
 import com.termux.x11.MainActivity
 import app.pocketfoundry.core.controller.ButtonMap
 import app.pocketfoundry.core.controller.Input
@@ -31,6 +32,7 @@ import app.pocketfoundry.core.logs.ScreenLog
 import app.pocketfoundry.core.runtime.Runtime
 import app.pocketfoundry.core.saves.OldApp
 import app.pocketfoundry.core.saves.Saves
+import app.pocketfoundry.core.steam.SteamService
 import app.pocketfoundry.core.steam.SteamSync
 import app.pocketfoundry.core.system.GITHUB
 import app.pocketfoundry.core.system.Paths
@@ -51,6 +53,7 @@ import app.pocketfoundry.ui.screens.launcher.SettingsScreen
 import app.pocketfoundry.ui.screens.launcher.SignInActivity
 import app.pocketfoundry.ui.screens.launcher.WelcomeScreen
 import app.pocketfoundry.ui.screens.layout.LayoutActivity
+import app.pocketfoundry.ui.screens.saves.SteamCloudDialog
 import app.pocketfoundry.ui.stage.Stage
 import app.pocketfoundry.ui.kit.Arrow
 import app.pocketfoundry.ui.kit.DialogHost
@@ -100,8 +103,11 @@ class LauncherActivity : FullScreenActivity() {
     private var error: String? = null
     private var afterAsking: (() -> Unit)? = null
     private var onPicked: ((List<Uri>) -> Unit)? = null
+    private var steamDialog: SteamCloudDialog? = null
     private val sessionChanged: () -> Unit = { refresh() }
     private val cloudChanged: () -> Unit = { if (SteamSync.running) home.showCloud(busy) else refresh() }
+
+    private val isResumedNow: Boolean get() = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
 
     // Android may recreate the activity while the picker is open.
     private val gamePicker = registerForActivityResult(StartActivityForResult()) { result -> picked(result)?.let(::importGame) }
@@ -143,6 +149,12 @@ class LauncherActivity : FullScreenActivity() {
         if (!checked) checkBuild()
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isResumedNow) handleOpenSteamCloud(intent)
+    }
+
     private fun checkBuild() {
         checked = true
         if (isStock) return
@@ -170,14 +182,42 @@ class LauncherActivity : FullScreenActivity() {
         Session.addListener(sessionChanged)
         SteamSync.addListener(cloudChanged)
         Session.keepAlive(this)
+        SteamService.onAppResumed(this)
         refresh()
+        handleOpenSteamCloud(intent)
     }
 
     override fun onPause() {
         SteamSync.removeListener(cloudChanged)
         Session.removeListener(sessionChanged)
+        SteamService.onAppPaused()
         stage?.pause()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        steamDialog?.onActivityDestroyed()
+        super.onDestroy()
+    }
+
+    fun openSteamCloud() {
+        if (steamDialog != null || Session.inGame || GameImport.installedVersion(this) == null) return
+        SteamCloudDialog(this).show()
+    }
+
+    fun onSteamDialogShown(dialog: SteamCloudDialog) {
+        steamDialog = dialog
+    }
+
+    fun onSteamDialogClosed(dialog: SteamCloudDialog) {
+        if (steamDialog === dialog) steamDialog = null
+    }
+
+    private fun handleOpenSteamCloud(intent: Intent?) {
+        if (intent?.getBooleanExtra(SteamService.EXTRA_OPEN_STEAM_CLOUD, false) == true) {
+            intent.removeExtra(SteamService.EXTRA_OPEN_STEAM_CLOUD)
+            openSteamCloud()
+        }
     }
 
     // androidx.core marks ComponentActivity's dispatchKeyEvent restricted, though Activity's is public API.
@@ -442,8 +482,9 @@ class LauncherActivity : FullScreenActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) bluetoothAsked.launch(Manifest.permission.BLUETOOTH_CONNECT)
     }
 
-    private fun askForNotifications(then: () -> Unit): Boolean {
+    fun askForNotifications(then: () -> Unit): Boolean {
         if (Build.VERSION.SDK_INT < 33) return false
+        if (!isResumedNow) return false
         if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return false
         if (settings.askedNotifications) return false
         settings.askedNotifications = true

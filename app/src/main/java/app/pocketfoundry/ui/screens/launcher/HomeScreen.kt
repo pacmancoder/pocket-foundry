@@ -37,7 +37,6 @@ import app.pocketfoundry.ui.kit.stack
 import app.pocketfoundry.ui.kit.withNote
 import app.pocketfoundry.ui.screens.saves.SavePicture
 import app.pocketfoundry.ui.screens.saves.SavesDialog
-import app.pocketfoundry.ui.screens.saves.SteamCloudDialog
 import app.pocketfoundry.ui.screens.saves.savedAgo
 import app.pocketfoundry.ui.screens.saves.whenSaved
 import app.pocketfoundry.ui.screens.saves.whenSavedShort
@@ -49,7 +48,7 @@ class HomeScreen(private val launcher: LauncherActivity) {
     private val continueSave = button(launcher, "Continue", Tone.GREEN, size = 17f) { Saves.newest(paths)?.let(launcher::play) }
     private val resume = button(launcher, "Resume", Tone.GREEN, size = 17f, onClick = launcher::showGame)
     private val mainMenu = button(launcher, "Main menu") { launcher.play(null) }
-    private val steamCloud = CloudButton(launcher) { SteamCloudDialog(launcher).show() }
+    private val steamCloud = CloudButton(launcher) { launcher.openSteamCloud() }
     private val settings = button(launcher, "Settings") { launcher.showSettings(true) }
     private val logs = button(launcher, "Logs") { LogActivity.open(launcher) }
     private val quit = button(launcher, "Quit", Tone.RED, Arrow.LEFT) { confirmQuit() }

@@ -20,7 +20,7 @@ class DialogHost(private val activity: Activity, private val onClosed: () -> Uni
 
     fun show(title: CharSequence, widthDp: Int, back: CharSequence, vararg actions: View, titleEnd: View? = null,
              titleLongPress: (() -> Unit)? = null, onBack: () -> Unit = {}, onDismiss: () -> Unit = {},
-             gravity: Int = Gravity.CENTER, build: LinearLayout.() -> Unit) {
+             outsideCloses: Boolean = true, gravity: Int = Gravity.CENTER, build: LinearLayout.() -> Unit) {
         Dropdown.dismissOpen()
         val heading = heading(activity, title)
         titleLongPress?.let { action -> heading.setOnLongClickListener { action(); true } }
@@ -35,7 +35,7 @@ class DialogHost(private val activity: Activity, private val onClosed: () -> Uni
         }
         val scrim = FrameLayout(activity).apply {
             setBackgroundColor(0x99000000.toInt())
-            setOnClickListener { close() }
+            setOnClickListener { if (outsideCloses) close() }
             isFocusable = false
             add(panel.apply { isClickable = true; isFocusable = false }, minOf(widthDp, activity.screenWidthDp - 2 * SIDE_MARGIN), WRAP, gravity,
                 start = SCREEN_MARGIN, top = SCREEN_MARGIN, end = SCREEN_MARGIN, bottom = SCREEN_MARGIN)
