@@ -6,4 +6,9 @@
     <string name="game_paused">Paused</string>
     <string name="game_quitting">Quitting…</string>
     <string name="quit">Quit</string>
+    <string name="steam_notification_channel">Steam Cloud</string>
+    <string name="steam_sync_title">Steam Cloud</string>
+    <string name="steam_sync_cancel">Cancel</string>
+    <string name="steam_sync_connecting">Connecting to Steam</string>
+    <string name="steam_sync_unlocking">Unlocking achievements</string>
 </resources>

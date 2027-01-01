@@ -9,6 +9,7 @@
     <!-- Keeps a paused game alive in the background, with Quit in its notification. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- The 2026 Steam Controller, through Valve's own Bluetooth service (SteamController.kt). -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
@@ -97,6 +98,11 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Keeps the player's game session alive while it is paused in the background" />
         </service>
+
+        <service
+            android:name=".core.steam.SteamService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <service android:name="com.termux.x11.utils.KeyInterceptor" tools:node="remove" />
 
